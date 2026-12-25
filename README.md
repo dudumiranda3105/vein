@@ -4,7 +4,7 @@
 
 ### <img src=".github/readme/install.png" alt="Install" height="48">
 
-Download `vein-<version>-windows-x64.zip` from [Releases](../../releases), unzip it and run `vein.exe`. VEIN needs `yt-dlp` and `FFmpeg` on your `PATH`:
+Download [`vein.exe`](../../releases/latest/download/vein.exe) directly from [Releases](../../releases), or download `vein-<version>-windows-x64.zip` and unzip it. VEIN needs `yt-dlp` and `FFmpeg` on your `PATH`:
 
 ```powershell
 winget install yt-dlp.yt-dlp Gyan.FFmpeg

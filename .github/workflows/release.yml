@@ -73,5 +73,5 @@ jobs:
 
       - name: Publish release
         run: |
-          gh release create $env:TAG "dist/$env:NAME.zip" dist/SHA256SUMS.txt `
+          gh release create $env:TAG "dist/$env:NAME.zip" "dist/$env:NAME/vein.exe" dist/SHA256SUMS.txt `
             --verify-tag --title "VEIN $env:VERSION" --generate-notes
