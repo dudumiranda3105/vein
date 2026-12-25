@@ -1,0 +1,130 @@
+namespace vein
+
+const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS downloads (id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT NOT NULL, preset TEXT NOT NULL, file_path TEXT NOT NULL, status TEXT NOT NULL, finished_at TEXT NOT NULL, elapsed_ms INTEGER NOT NULL DEFAULT 0);"
+const MIGRATE_ELAPSED_SQL: str = "ALTER TABLE downloads ADD COLUMN elapsed_ms INTEGER NOT NULL DEFAULT 0;"
+
+priv fn ensure_schema(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = try { let _ = db.exec(SCHEMA_SQL)?; true } catch { _ => false }
+    // Safe migration for pre-1.0 databases created without elapsed_ms
+    let _ = try { let _ = db.exec(MIGRATE_ELAPSED_SQL)?; true } catch { _ => false }
+}
+
+pub fn history_init(db_path: str, wall_ns: i64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(wall_ns)
+        ensure_schema(mut db)
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn history_record(
+    db_path: str,
+    url: str,
+    title: str,
+    preset: str,
+    file_path: str,
+    status: str,
+    elapsed_ms: u64,
+    wall_ns: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(wall_ns)
+        ensure_schema(mut db)
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(url),
+            bsqlite.OwnedVal.text(title),
+            bsqlite.OwnedVal.text(preset),
+            bsqlite.OwnedVal.text(file_path),
+            bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.Int(elapsed_ms.to_i64()),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO downloads (url, title, preset, file_path, status, finished_at, elapsed_ms) VALUES (?, ?, ?, ?, ?, datetime('now'), ?)",
+            params.view_of(),
+        )?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn cell_to_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rs.cell(row, col) else { return "" }
+    match v {
+        .Text(bytes) => try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "" }
+        .Int(n) => "${n}"
+        .Real(f) => "${f}"
+        _ => ""
+    }
+}
+
+priv fn cell_to_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rs.cell(row, col) else { return 0 }
+    match v {
+        .Int(n) => n
+        _ => 0
+    }
+}
+
+pub fn history_load(db_path: str, limit: u64) -> Vec<HistoryItem> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let items: Vec<HistoryItem> = []
+    try {
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        ensure_schema(mut db)
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit.to_i64())]
+        let rs = db.query_params(
+            "SELECT id, url, title, preset, file_path, status, finished_at, elapsed_ms FROM downloads ORDER BY id DESC LIMIT ?",
+            params.view_of(),
+        )?
+        for r in 0..rs.len() {
+            let em = cell_to_i64(rs, r, 7)
+            items.push(HistoryItem {
+                id: cell_to_i64(rs, r, 0),
+                url: cell_to_str(rs, r, 1),
+                title: cell_to_str(rs, r, 2),
+                preset: cell_to_str(rs, r, 3),
+                file_path: cell_to_str(rs, r, 4),
+                status: cell_to_str(rs, r, 5),
+                finished_at: cell_to_str(rs, r, 6),
+                elapsed_ms: if em > 0 { em.to_u64() } else { 0u64 },
+            })
+        }
+        items
+    } catch {
+        _ => items
+    }
+}
+
+pub fn history_delete(db_path: str, id: i64, wall_ns: i64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(wall_ns)
+        ensure_schema(mut db)
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+        let _ = db.exec_params("DELETE FROM downloads WHERE id = ?", params.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn history_clear(db_path: str, wall_ns: i64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let db = bsqlite.Database.open_rw(db_path)?
+        defer bsqlite.Database.close(move db)
+        db.set_clock_wall_ns(wall_ns)
+        ensure_schema(mut db)
+        let _ = db.exec("DELETE FROM downloads;")?
+        true
+    } catch {
+        _ => false
+    }
+}

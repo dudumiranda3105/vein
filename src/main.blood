@@ -1,0 +1,1507 @@
+namespace vein
+
+pub const VERSION: str = "1.1.0"
+
+/// Documented Win32 helper applying our embedded icon (WM_SETICON) and obsidian #090909 DWM caption.
+@derive(abi.C)
+pub extern service VeinChrome {
+    fn apply() -> u64 = "vein_win_apply_chrome"
+}
+
+// Custom DirectWrite face slots registered on launch (>= ui.FACE_USER = 16).
+priv const FACE_MONO_REG: u8 = ui.FACE_USER
+priv const FACE_MONO_BOLD: u8 = ui.FACE_USER + 1u8
+priv const FACE_DISPLAY: u8 = ui.FACE_USER + 2u8
+
+@derive(std.Copy, std.Eq)
+enum Tab {
+    Queue
+    History
+}
+
+@derive(std.Eq)
+enum Msg {
+    UrlChanged(str)
+    OutDirChanged(str)
+    PasteUrl
+    SetDestDownloads
+    SetDestVideos
+    SetDestMusic
+    SetPreset(Preset)
+    ToggleSubs
+    ToggleThumb
+    TogglePlaylist
+    SetParallel(u64)
+    Enqueue
+    CancelJob(u64)
+    RetryJob(u64)
+    RemoveJob(u64)
+    OpenJobFile(u64)
+    ClearFinished
+    SetTab(Tab)
+    RequeueHistory(u64)
+    DeleteHistory(i64)
+    ClearHistory
+    OpenFolder
+    ToggleFullscreen
+    Quit
+}
+
+struct AppState {
+    url_input: str
+    output_dir: str
+    preset: Preset
+    subtitles: bool
+    embed_thumb: bool
+    playlist: bool
+    max_parallel: u64
+    active_tab: Tab
+    next_id: u64
+    notice: str
+    notice_is_error: bool
+    jobs: Vec<DownloadJob>
+    history: Vec<HistoryItem>
+    yt_dlp_bin: str
+    use_aria2c: bool
+    cache_dir: str
+    db_path: str
+    // Animation state, raymarched pixel-art 3D blood droplet, and blood-lang.org springs
+    anim_t: f32
+    intro_t: f32
+    wall_now_ns: i64
+    active_n: u64
+    frameless: bool
+    fullscreen: bool
+    // [data-spot] gliding crimson underline springs (left_x, width)
+    fmt_spot_x: ui.motion.Value
+    fmt_spot_w: ui.motion.Value
+    tab_spot_x: ui.motion.Value
+    tab_spot_w: ui.motion.Value
+    wrk_spot_x: ui.motion.Value
+    wrk_spot_w: ui.motion.Value
+    // .ink-pages view cross-fade + .source-stamp ink wipe
+    view_fade: ui.motion.Value
+    hint_anim: ui.motion.Value
+    notice_anim: ui.motion.Value
+    odo_active: ui.kit.Odometer
+    odo_queued: ui.kit.Odometer
+    odo_done: ui.kit.Odometer
+    odo_hist: ui.kit.Odometer
+    host_handle: u64
+    droplet_img: ui.ImageId
+}
+
+// blood-lang.org exact editorial color palette
+priv fn col_bg() -> ui.Color { ui.Color.srgb(9, 9, 9, 1.0) }
+priv fn col_cmd_bg() -> ui.Color { ui.Color.srgb(19, 18, 17, 1.0) }
+priv fn col_active_wash() -> ui.Color { ui.Color.srgb(24, 11, 13, 1.0) }
+priv fn col_rule() -> ui.Color { ui.Color.srgb(42, 40, 38, 1.0) }
+priv fn col_cmd_border() -> ui.Color { ui.Color.srgb(52, 50, 48, 1.0) }
+priv fn col_cmd_border_hi() -> ui.Color { ui.Color.srgb(90, 86, 80, 1.0) }
+priv fn col_crimson() -> ui.Color { ui.Color.srgb(220, 31, 58, 1.0) }
+priv fn col_crimson_hot() -> ui.Color { ui.Color.srgb(255, 66, 88, 1.0) }
+priv fn col_maroon() -> ui.Color { ui.Color.srgb(44, 11, 19, 1.0) }
+priv fn col_white() -> ui.Color { ui.Color.srgb(255, 255, 255, 1.0) }
+priv fn col_bone() -> ui.Color { ui.Color.srgb(227, 225, 221, 1.0) }
+priv fn col_muted() -> ui.Color { ui.Color.srgb(162, 162, 162, 1.0) }
+priv fn col_dim() -> ui.Color { ui.Color.srgb(137, 137, 137, 1.0) }
+priv fn col_ok() -> ui.Color { ui.Color.srgb(74, 222, 128, 1.0) }
+priv fn col_warn() -> ui.Color { ui.Color.srgb(251, 191, 36, 1.0) }
+priv fn col_err() -> ui.Color { ui.Color.srgb(255, 66, 88, 1.0) }
+
+priv fn spring_crisp() -> ui.Transition {
+    .Curve(ui.motion.Spring { duration: 0.28, bounce: 0.10 })
+}
+
+priv fn spring_spot() -> ui.motion.Spring {
+    ui.motion.Spring { duration: 0.26, bounce: 0.08 }
+}
+
+priv fn spring_ink() -> ui.motion.Spring {
+    ui.motion.Spring { duration: 0.22, bounce: 0.0 }
+}
+
+// OpenMono exact horizontal metrics calibrated at 11.5pt for [data-spot] gliding bars.
+priv const TAB_PAD_X: f32 = 1.0
+priv const CHAR_W_115: f32 = 6.95
+priv const FMT_GAP: f32 = 20.0
+priv const VIEW_GAP: f32 = 26.0
+priv const WRK_GAP: f32 = 14.0
+
+priv fn fmt_tab_span(p: Preset) -> (f32, f32) {
+    let w_best = 8.0 * CHAR_W_115 + TAB_PAD_X * 2.0
+    let w_1080 = 5.0 * CHAR_W_115 + TAB_PAD_X * 2.0
+    let w_720 = 4.0 * CHAR_W_115 + TAB_PAD_X * 2.0
+    let w_mp3 = 3.0 * CHAR_W_115 + TAB_PAD_X * 2.0
+    let w_m4a = 3.0 * CHAR_W_115 + TAB_PAD_X * 2.0
+    match p {
+        .BestMp4 => (0.0, w_best)
+        .Video1080 => (w_best + FMT_GAP, w_1080)
+        .Video720 => (w_best + FMT_GAP + w_1080 + FMT_GAP, w_720)
+        .AudioMp3 => (w_best + FMT_GAP + w_1080 + FMT_GAP + w_720 + FMT_GAP, w_mp3)
+        .AudioM4a => (w_best + FMT_GAP + w_1080 + FMT_GAP + w_720 + FMT_GAP + w_mp3 + FMT_GAP, w_m4a)
+    }
+}
+
+priv fn wrk_tab_span(n: u64) -> (f32, f32) {
+    let w = 2.0 * CHAR_W_115 + TAB_PAD_X * 2.0
+    if n <= 1 {
+        (0.0, w)
+    } else if n == 2 {
+        (w + WRK_GAP, w)
+    } else {
+        ((w + WRK_GAP) * 2.0, w)
+    }
+}
+
+priv fn view_tab_span(t: Tab, jobs_len: u64, hist_len: u64) -> (f32, f32) {
+    let q_lbl = "QUEUE [${jobs_len}]"
+    let h_lbl = "HISTORY [${hist_len}]"
+    let w_q = q_lbl.len().to_f32() * CHAR_W_115 + TAB_PAD_X * 2.0
+    let w_h = h_lbl.len().to_f32() * CHAR_W_115 + TAB_PAD_X * 2.0
+    match t {
+        .Queue => (0.0, w_q)
+        .History => (w_q + VIEW_GAP, w_h)
+    }
+}
+
+/// Renders blood-lang.org's `[data-spot]` gliding crimson indicator bar along a baseline rule.
+@budget(max_heap_allocs: 0)
+priv fn paint_spot_track(spot_x: f32, spot_w: f32, show_base: bool, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let cy = c.bounds.h * 0.5
+    if show_base {
+        c.line(
+            ui.canvas.Pt.new(0.0, cy),
+            ui.canvas.Pt.new(w, cy),
+            ui.canvas.StrokeStyle { width: 1.0, ink: col_rule() },
+        )
+    }
+    let x0 = if spot_x < 0.0 { 0.0 } else { spot_x }
+    let x1 = if spot_x + spot_w > w { w } else { spot_x + spot_w }
+    if x1 > x0 {
+        // Subtle crimson glow halo directly under the gliding bar
+        c.line(
+            ui.canvas.Pt.new(x0 - 2.0, cy),
+            ui.canvas.Pt.new(x1 + 2.0, cy),
+            ui.canvas.StrokeStyle { width: 4.0, ink: col_crimson().with_alpha(0.28), caps: ui.CAP_ROUND },
+        )
+        // Crisp 2.5px blood-lang.org crimson ink bar
+        c.line(
+            ui.canvas.Pt.new(x0, cy),
+            ui.canvas.Pt.new(x1, cy),
+            ui.canvas.StrokeStyle { width: 2.5, ink: col_crimson(), caps: ui.CAP_ROUND },
+        )
+    }
+}
+
+/// Animated rolling crimson ink-wipe bar under changing hints/notices (echoes `.source-stamp`).
+@budget(max_heap_allocs: 0)
+priv fn paint_ink_wipe(progress: f32, color: ui.Color, mut c: ui.canvas.Ctx) {
+    let u = ui.clamp01(progress)
+    let w = c.bounds.w
+    let cy = c.bounds.h * 0.5
+    let head = u * w
+    let tail = if u > 0.45 { ((u - 0.45) / 0.55) * w } else { 0.0 }
+    if head > tail {
+        c.line(
+            ui.canvas.Pt.new(tail, cy),
+            ui.canvas.Pt.new(head, cy),
+            ui.canvas.StrokeStyle { width: 2.0, ink: color.with_alpha(1.0 - u * 0.72), caps: ui.CAP_ROUND },
+        )
+    }
+}
+
+/// Staggered entrance opacity matching blood-lang.org editorial reveal.
+@budget(max_heap_allocs: 0)
+priv fn intro_alpha(intro_t: f32, delay: f32, span: f32) -> f32 {
+    if intro_t >= delay + span { return 1.0 }
+    if intro_t <= delay { return 0.0 }
+    let u = (intro_t - delay) / span
+    // Smooth ease-out cubic
+    let inv = 1.0 - u
+    1.0 - inv * inv * inv
+}
+
+priv fn status_color(s: JobStatus) -> ui.Color {
+    match s {
+        .Queued => col_dim()
+        .Downloading => col_crimson()
+        .Processing => col_warn()
+        .Done => col_ok()
+        .Failed => col_err()
+        .Cancelled => col_dim()
+    }
+}
+
+priv fn status_label_upper(s: JobStatus) -> str {
+    match s {
+        .Queued => "QUEUED"
+        .Downloading => "STREAMING"
+        .Processing => "FFMPEG"
+        .Done => "DONE"
+        .Failed => "FAILED"
+        .Cancelled => "CANCELLED"
+    }
+}
+
+priv fn preset_short(p: Preset) -> str {
+    match p {
+        .BestMp4 => "BEST MP4"
+        .Video1080 => "1080P"
+        .Video720 => "720P"
+        .AudioMp3 => "MP3"
+        .AudioM4a => "M4A"
+    }
+}
+
+priv fn preset_hint(p: Preset) -> str {
+    match p {
+        .BestMp4 => "highest available video + audio merged to mp4"
+        .Video1080 => "full hd 1080p mp4 — balanced quality and size"
+        .Video720 => "compact 720p mp4 — fast download, small file"
+        .AudioMp3 => "extract audio track only as high-quality mp3"
+        .AudioM4a => "extract audio track only as m4a (aac)"
+    }
+}
+
+priv fn install_fonts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, paths: FontPaths) needs { ui.WindowHost } {
+    if !paths.mono_regular.is_empty() {
+        r.font(FACE_MONO_REG, paths.mono_regular, 0u8)
+    } else {
+        r.font(FACE_MONO_REG, "Cascadia Mono", 0u8)
+    }
+    if !paths.mono_bold.is_empty() {
+        r.font(FACE_MONO_BOLD, paths.mono_bold, 3u8)
+    } else {
+        r.font(FACE_MONO_BOLD, "Cascadia Mono", 3u8)
+    }
+    if !paths.anton.is_empty() {
+        r.font(FACE_DISPLAY, paths.anton, 3u8)
+    } else {
+        r.font(FACE_DISPLAY, "Impact", 3u8)
+    }
+}
+
+priv fn upload_droplet_frame(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    prev_id: ui.ImageId,
+    rgba: [u8],
+) -> ui.ImageId needs { ui.WindowHost } {
+    let host = r.window_handle(ui.app.MAIN)
+    if host == 0u64 { return prev_id }
+    let next_raw = ui.WindowHost.image(host, prev_id.raw.to_u64(), rgba, DROPLET_DIM, DROPLET_DIM).to_u32()
+    ui.ImageId { raw: next_raw }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Vector Marks (matching blood-lang.org `.try-act::before` & ECG pulse)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn paint_caret_mark(color: ui.Color, mut c: ui.canvas.Ctx) {
+    let cy = c.bounds.h * 0.5
+    c.tri_solid(
+        ui.canvas.Pt.new(0.0, cy - 3.6),
+        ui.canvas.Pt.new(0.0, cy + 3.6),
+        ui.canvas.Pt.new(6.0, cy),
+        color,
+        0u32,
+    )
+}
+
+priv fn draw_caret(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.canvas(key, ui.Size { w: 7.0, h: 10.0 }, |mut c, _| { paint_caret_mark(color, mut c) })
+    v.decorative()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ecg_sample(u: f32) -> f32 {
+    let p = (u - 0.18) * 20.0
+    let q = (u - 0.36) * 44.0
+    let r = (u - 0.41) * 48.0
+    let s = (u - 0.46) * 44.0
+    let tt = (u - 0.66) * 16.0
+    0.22 / (1.0 + p * p) - 0.32 / (1.0 + q * q) + 1.0 / (1.0 + r * r) - 0.45 / (1.0 + s * s) + 0.30 / (1.0 + tt * tt)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_ecg_pulse(t: f32, active: bool, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let mid = h * 0.58
+    let amp = h * (if active { 0.42 } else { 0.30 })
+    let speed: f32 = if active { 1.35 } else { 0.58 }
+    let head = (t * speed) - (t * speed).floor()
+
+    c.line(
+        ui.canvas.Pt.new(0.0, mid),
+        ui.canvas.Pt.new(w, mid),
+        ui.canvas.StrokeStyle { width: 1.0, ink: col_rule().with_alpha(0.60) },
+    )
+    let segs: u64 = 48
+    let i: u64 = 0
+    while i < segs {
+        let u0 = i.to_f32() / segs.to_f32()
+        let u1 = (i + 1).to_f32() / segs.to_f32()
+        let dist = head - u0
+        let wrap = if dist < 0.0 { dist + 1.0 } else { dist }
+        let alpha = ui.clamp01(1.0 - wrap * 1.2)
+        let y0 = mid - ecg_sample(u0) * amp
+        let y1 = mid - ecg_sample(u1) * amp
+        let ink = if wrap < 0.14 {
+            col_crimson_hot().with_alpha(0.55 + alpha * 0.45)
+        } else {
+            col_crimson().with_alpha(0.10 + alpha * 0.65)
+        }
+        c.line(
+            ui.canvas.Pt.new(u0 * w, y0),
+            ui.canvas.Pt.new(u1 * w, y1),
+            ui.canvas.StrokeStyle { width: if wrap < 0.09 { 2.0 } else { 1.2 }, ink, caps: ui.CAP_ROUND },
+        )
+        i += 1
+    }
+    let hx = head * w
+    let hy = mid - ecg_sample(head) * amp
+    c.arc(ui.canvas.Pt.new(hx, hy), 2.4, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.6, ink: col_crimson_hot(), caps: ui.CAP_ROUND })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn paint_flow_bar(t: f32, value: f32, color: ui.Color, active: bool, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let clamped = ui.clamp01(value)
+    c.line(
+        ui.canvas.Pt.new(0.0, h * 0.5),
+        ui.canvas.Pt.new(w, h * 0.5),
+        ui.canvas.StrokeStyle { width: h, ink: ui.Color.srgb(34, 32, 30, 1.0) },
+    )
+    if active && clamped <= 0.01 {
+        let u = (t * 0.85) - (t * 0.85).floor()
+        let x0 = (u - 0.16) * w
+        let x1 = (u + 0.16) * w
+        let a = if x0 < 0.0 { 0.0 } else { x0 }
+        let b = if x1 > w { w } else { x1 }
+        if b > a {
+            c.line(ui.canvas.Pt.new(a, h * 0.5), ui.canvas.Pt.new(b, h * 0.5), ui.canvas.StrokeStyle { width: h, ink: col_crimson_hot() })
+        }
+        return
+    }
+    let fill_w = w * clamped
+    if fill_w > 0.5 {
+        c.line(ui.canvas.Pt.new(0.0, h * 0.5), ui.canvas.Pt.new(fill_w, h * 0.5), ui.canvas.StrokeStyle { width: h, ink: color })
+        if active && fill_w > 24.0 {
+            let u = (t * 1.1) - (t * 1.1).floor()
+            let sx = u * fill_w
+            let a = if sx - 24.0 < 0.0 { 0.0 } else { sx - 24.0 }
+            let b = if sx + 24.0 > fill_w { fill_w } else { sx + 24.0 }
+            if b > a {
+                c.line(ui.canvas.Pt.new(a, h * 0.5), ui.canvas.Pt.new(b, h * 0.5), ui.canvas.StrokeStyle { width: h, ink: ui.Color.srgb(255, 165, 178, 0.78) })
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Editorial Components (faithfully matching blood-lang.org Source.css & home-preview.css)
+// ---------------------------------------------------------------------------
+
+/// Signature blood-lang.org ink stamp: obsidian bold OpenMono inside solid #dc1f3a.
+priv fn draw_stamp(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, fg: ui.Color) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        radius: 2.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, FACE_MONO_BOLD),
+        color: .Some(fg),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st, align: .Center }) { mut v =>
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Editorial text action link (bare monospace text, turns crimson/white on hover — no noisy border!).
+priv fn draw_link_action(mut v: ui.View<Msg>, key: str, label: str, accent: bool, msg: Msg) {
+    let base_col = if accent { col_crimson_hot() } else { col_dim() }
+    let hov_col = if accent { col_white() } else { col_bone() }
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(4.0, 3.0),
+        animate: true,
+        transition: spring_crisp(),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, FACE_MONO_REG),
+        color: .Some(base_col),
+        hover_color: .Some(hov_col),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st, align: .Center }) { mut v =>
+        v.on_click(msg.clone())
+        v.text("t", label, txt_st)
+    }
+}
+
+/// Primary solid crimson stamp button (exact blood-lang.org CTA tone).
+priv fn draw_primary_btn(mut v: ui.View<Msg>, key: str, label: str, msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(col_crimson()),
+        hover_bg: .Some(col_crimson_hot()),
+        pressed_bg: .Some(ui.Color.srgb(176, 20, 44, 1.0)),
+        radius: 2.0,
+        pad: ui.Insets.xy(16.0, 9.0),
+        animate: true,
+        transition: spring_crisp(),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, FACE_MONO_BOLD),
+        color: .Some(col_bg()),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st, align: .Center }) { mut v =>
+        v.on_click(msg.clone())
+        v.text("lbl", label, txt_st)
+    }
+}
+
+/// Minimal inline button styled after `.start-command` / hover border in home-preview.css.
+priv fn draw_flat_btn(mut v: ui.View<Msg>, key: str, label: str, msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(col_cmd_bg()),
+        hover_bg: .Some(ui.Color.srgb(28, 26, 25, 1.0)),
+        border: .Some(col_cmd_border()),
+        hover_border: .Some(col_cmd_border_hi()),
+        border_w: 1.0,
+        radius: 2.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+        animate: true,
+        transition: spring_crisp(),
+    })
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, FACE_MONO_REG),
+        color: .Some(col_bone()),
+        hover_color: .Some(col_white()),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st, align: .Center }) { mut v =>
+        v.on_click(msg.clone())
+        v.text("lbl", label, txt_st)
+    }
+}
+
+/// Sharp blood-lang.org editorial checkbox in real OpenMono (zero truncation!).
+priv fn draw_editorial_check(mut v: ui.View<Msg>, key: str, label: str, checked: bool, msg: Msg) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(if checked { col_crimson() } else { col_cmd_bg() }),
+        border: .Some(if checked { col_crimson() } else { col_cmd_border_hi() }),
+        hover_border: .Some(if checked { col_crimson_hot() } else { col_bone() }),
+        border_w: 1.0,
+        radius: 2.0,
+        animate: true,
+        transition: spring_crisp(),
+    })
+    let mark_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, FACE_MONO_BOLD),
+        color: .Some(col_bg()),
+        text_trim: .Cap,
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, if checked { FACE_MONO_BOLD } else { FACE_MONO_REG }),
+        color: .Some(if checked { col_white() } else { col_muted() }),
+        hover_color: .Some(col_white()),
+        text_trim: .Cap,
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(msg.clone())
+        v.row("box", ui.Box { w: .Fixed { pt: 15.0 }, h: .Fixed { pt: 15.0 }, style: box_st, align: .Center, justify: .Center }) { mut v =>
+            if checked {
+                v.text("x", "x", mark_st)
+            }
+        }
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+/// Tab button paired with a shared `[data-spot]` gliding crimson underline track.
+priv fn draw_spot_tab(mut v: ui.View<Msg>, key: str, label: str, active: bool, msg: Msg) {
+    let fg = v.style(ui.Style {
+        font: ui.Font.sized(11.5, if active { FACE_MONO_BOLD } else { FACE_MONO_REG }),
+        color: .Some(if active { col_white() } else { col_dim() }),
+        hover_color: .Some(if active { col_white() } else { col_bone() }),
+        text_trim: .Cap,
+        animate: true,
+        transition: spring_crisp(),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(TAB_PAD_X, 2.0) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.text("lbl", label, fg)
+    }
+}
+
+/// Bare editorial stat readout (no heavy box border — just pure typography + rolling Odometer).
+priv fn draw_stat_inline(mut v: ui.View<Msg>, key: str, label: str, odo: ui.kit.Odometer, accent: ui.Color, spinning: bool) {
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, FACE_MONO_REG),
+        color: .Some(col_dim()),
+        text_trim: .Cap,
+    })
+    let num_type = ui.kit.NumberType {
+        column: 10.5,
+        height: 20.0,
+        size: 16.0,
+        color: accent,
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        if spinning {
+            ui.kit.spinner(mut v, "sp", 12.0, col_crimson_hot())
+        }
+        ui.kit.rolling_number(mut v, "num", odo, num_type)
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+/// Open hairline-separated job row (editorial, not a heavy SaaS box!).
+priv fn draw_job_row(mut v: ui.View<Msg>, job: DownloadJob, anim_t: f32, wall_now_ns: i64) {
+    let is_active = job.status == .Downloading || job.status == .Processing
+    let badge_col = status_color(job.status)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if is_active { col_active_wash() } else { ui.Color.clear() }),
+        pad: ui.Insets.xy(12.0, 14.0),
+        animate: true,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 10.0,
+        transition: spring_crisp(),
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, FACE_MONO_BOLD),
+        color: .Some(col_white()),
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, FACE_MONO_REG),
+        color: .Some(col_muted()),
+    })
+    let stage_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, FACE_MONO_REG),
+        color: .Some(if is_active { col_crimson_hot() } else { col_dim() }),
+    })
+    let err_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, FACE_MONO_REG),
+        color: .Some(col_err()),
+    })
+    let display_title = if job.title.is_empty() { job.url } else { job.title }
+    let elapsed_str = if job.elapsed_ms > 0 {
+        format_duration_ms(job.elapsed_ms)
+    } else if is_active && job.started_ns > 0 && wall_now_ns > job.started_ns {
+        format_duration_ms(((wall_now_ns - job.started_ns) / 1_000_000i64).to_u64())
+    } else {
+        ""
+    }
+    let sizes = if job.status == .Done {
+        let sz = if job.total_bytes > 0 {
+            format_bytes(job.total_bytes)
+        } else if job.downloaded_bytes > 0 {
+            format_bytes(job.downloaded_bytes)
+        } else {
+            "saved"
+        }
+        if !elapsed_str.is_empty() { "${sz}  ·  in ${elapsed_str}" } else { sz }
+    } else if job.total_bytes > 0 && job.downloaded_bytes > 0 {
+        "${format_bytes(job.downloaded_bytes)} / ${format_bytes(job.total_bytes)}"
+    } else if job.downloaded_bytes > 0 {
+        format_bytes(job.downloaded_bytes)
+    } else if !job.stage.is_empty() {
+        job.stage.clone()
+    } else {
+        "waiting for stream..."
+    }
+    let badge_fg = if job.status == .Queued || job.status == .Cancelled { col_bone() } else { col_bg() }
+    let metrics = if job.status == .Done && !elapsed_str.is_empty() {
+        "${preset_short(job.preset)}  ·  100.0%  ·  downloaded in ${elapsed_str}"
+    } else if is_active && !elapsed_str.is_empty() {
+        "${preset_short(job.preset)}  ·  ${format_percent(job.display_progress)}  ·  ${format_speed(job.speed_bps)}  ·  eta ${format_eta(job.eta_s)}  ·  ${elapsed_str}"
+    } else {
+        "${preset_short(job.preset)}  ·  ${format_percent(job.display_progress)}  ·  ${format_speed(job.speed_bps)}  ·  eta ${format_eta(job.eta_s)}"
+    }
+    let bar_val = job.display_progress
+
+    v.col("job_${job.id}", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("inner", ui.Box { w: .Fill, h: .Hug, style: row_st, gap: 12.0 }) { mut v =>
+            v.rect("stripe", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(badge_col) }) })
+            v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    if is_active {
+                        ui.kit.spinner(mut v, "sp", 13.0, badge_col)
+                    }
+                    v.text("title", display_title, title_st)
+                    v.space()
+                    draw_stamp(mut v, "badge", status_label_upper(job.status), badge_col, badge_fg)
+                    if job.status == .Queued || is_active {
+                        draw_link_action(mut v, "cancel", "cancel", true, .CancelJob(job.id))
+                    } else {
+                        if job.status == .Done && !job.output_file.is_empty() {
+                            draw_link_action(mut v, "open", "show file", false, .OpenJobFile(job.id))
+                        }
+                        draw_link_action(mut v, "retry", "retry", false, .RetryJob(job.id))
+                        draw_link_action(mut v, "rm", "remove", true, .RemoveJob(job.id))
+                    }
+                }
+                v.row("meta_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("metrics", metrics, meta_st)
+                    v.space()
+                    v.text("stage", sizes, stage_st)
+                }
+                v.canvas("bar", ui.Size { w: 880.0, h: 3.0 }, |mut c, _| {
+                    paint_flow_bar(anim_t, bar_val, badge_col, is_active, mut c)
+                })
+                v.decorative()
+                if !job.error_msg.is_empty() {
+                    v.text("err", job.error_msg, err_st)
+                }
+            }
+        }
+        v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(col_rule()) }) })
+    }
+}
+
+priv fn draw_history_row(mut v: ui.View<Msg>, idx: u64, item: HistoryItem) {
+    let ok = item.status == "Done" || item.status == "DONE"
+    let dot_col = if ok { col_ok() } else { col_err() }
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 12.0),
+        animate: true,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 8.0,
+        transition: spring_crisp(),
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, FACE_MONO_BOLD),
+        color: .Some(col_bone()),
+    })
+    let meta_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, FACE_MONO_REG),
+        color: .Some(col_dim()),
+    })
+    let meta_txt = if item.elapsed_ms > 0 {
+        "${item.preset}  ·  ${format_duration_ms(item.elapsed_ms)}  ·  ${item.finished_at}  ·  ${item.file_path}"
+    } else {
+        "${item.preset}  ·  ${item.finished_at}  ·  ${item.file_path}"
+    }
+    v.col("hist_${item.id}", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("body", ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 12.0 }) { mut v =>
+            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.text("t", item.title, title_st)
+                v.text("m", meta_txt, meta_st)
+            }
+            draw_stamp(mut v, "st", if ok { "DONE" } else { "FAILED" }, dot_col, col_bg())
+            draw_link_action(mut v, "requeue", "re-queue", false, .RequeueHistory(idx))
+            draw_link_action(mut v, "del", "delete", true, .DeleteHistory(item.id))
+        }
+        v.rect("div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(col_rule()) }) })
+    }
+}
+
+priv fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let outer_st = v.style(ui.Style { bg: .Some(col_bg()) })
+    let sheet_st = v.style(ui.Style { pad: ui.Insets.xy(48.0, 26.0) })
+    let rule_st = v.style(ui.Style { bg: .Some(col_rule()) })
+    let wordmark_st = v.style(ui.Style {
+        font: ui.Font.sized(52.0, FACE_DISPLAY),
+        color: .Some(col_crimson()),
+        text_trim: .Cap,
+    })
+    let lead_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, FACE_MONO_REG),
+        color: .Some(col_bone()),
+        text_trim: .Cap,
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, FACE_MONO_REG),
+        color: .Some(col_muted()),
+    })
+    let dim_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, FACE_MONO_REG),
+        color: .Some(col_dim()),
+        text_trim: .Cap,
+    })
+    let cmd_st = v.style(ui.Style {
+        bg: .Some(col_cmd_bg()),
+        border: .Some(col_cmd_border()),
+        hover_border: .Some(col_cmd_border_hi()),
+        border_w: 1.0,
+        radius: 2.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
+    let field_bare_st = v.style(ui.Style {
+        bg: .Some(col_cmd_bg()),
+        border_w: 0.0,
+        pad: ui.Insets.xy(4.0, 4.0),
+        font: ui.Font.sized(13.0, FACE_MONO_REG),
+        color: .Some(col_white()),
+    })
+    let path_field_st = v.style(ui.Style {
+        bg: .Some(col_cmd_bg()),
+        border: .Some(col_cmd_border()),
+        hover_border: .Some(col_cmd_border_hi()),
+        pressed_border: .Some(col_crimson()),
+        border_w: 1.0,
+        radius: 2.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(11.0, FACE_MONO_REG),
+        color: .Some(col_bone()),
+    })
+
+    let is_busy = s.active_n > 0
+    let t_now = s.anim_t
+    let a_hdr = intro_alpha(s.intro_t, 0.00, 0.24)
+    let a_stat = intro_alpha(s.intro_t, 0.08, 0.26)
+    let a_comp = intro_alpha(s.intro_t, 0.14, 0.28)
+    let a_tabs = intro_alpha(s.intro_t, 0.20, 0.26)
+    let a_list = intro_alpha(s.intro_t, 0.26, 0.30) * ui.clamp01(s.view_fade.x)
+
+    let fsx = s.fmt_spot_x.x
+    let fsw = s.fmt_spot_w.x
+    let tsx = s.tab_spot_x.x
+    let tsw = s.tab_spot_w.x
+    let wsx = s.wrk_spot_x.x
+    let wsw = s.wrk_spot_w.x
+    let h_prog = s.hint_anim.x
+    let n_prog = s.notice_anim.x
+
+    let hdr_wrap_st = v.style(ui.Style { opacity: a_hdr })
+    let stat_wrap_st = v.style(ui.Style { opacity: a_stat })
+    let comp_wrap_st = v.style(ui.Style { opacity: a_comp })
+    let tabs_wrap_st = v.style(ui.Style { opacity: a_tabs })
+    let list_wrap_st = v.style(ui.Style { opacity: a_list })
+    let hint_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, FACE_MONO_REG),
+        color: .Some(col_muted()),
+        opacity: 0.35 + 0.65 * ui.clamp01(h_prog),
+    })
+
+    v.col("outer", ui.Box { w: .Fill, h: .Fill, style: outer_st }) { mut v =>
+        // Thin 2px crimson edge rule matching blood-lang.org accent
+        v.rect("top_rule", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: v.style(ui.Style { bg: .Some(col_crimson()) }) })
+
+        // Optional sleek frameless top bar when launched with --frameless or fullscreen
+        if s.frameless || s.fullscreen {
+            let chrome_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(12, 11, 11, 1.0)),
+                pad: ui.Insets.xy(16.0, 6.0),
+            })
+            v.row("chrome", ui.Box { w: .Fill, h: .Hug, style: chrome_st, align: .Center, gap: 10.0 }) { mut v =>
+                if !s.droplet_img.is_none() {
+                    v.image("ch_ico", ui.Size { w: 16.0, h: 16.0 }, s.droplet_img)
+                }
+                v.text("ch_ttl", "VEIN", dim_st)
+                draw_stamp(mut v, "ch_v", "V${VERSION}", col_maroon(), col_crimson_hot())
+                v.space()
+                if s.fullscreen {
+                    draw_link_action(mut v, "ch_fs", "exit full", false, .ToggleFullscreen)
+                }
+                draw_link_action(mut v, "ch_close", "close", true, .Quit)
+            }
+            v.rect("chrome_rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+        }
+
+        v.col("sheet", ui.Box { w: .Fill, h: .Fill, style: sheet_st, gap: 18.0 }) { mut v =>
+            // Hero Header: official blood-lang.org card.png typography + 3D liquid droplet + ECG
+            v.row("header", ui.Box { w: .Fill, h: .Hug, style: hdr_wrap_st, align: .Center, gap: 20.0 }) { mut v =>
+                if !s.droplet_img.is_none() {
+                    v.image("drop_hdr", ui.Size { w: 54.0, h: 54.0 }, s.droplet_img)
+                }
+                v.col("brand", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.row("title_row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("name", "VEIN", wordmark_st)
+                        draw_stamp(mut v, "ver", "V${VERSION}", col_maroon(), col_crimson_hot())
+                        if s.use_aria2c {
+                            draw_stamp(mut v, "accel", "ARIA2C 16X", col_ok(), col_bg())
+                        } else {
+                            draw_stamp(mut v, "accel", "TURBO -N8", col_maroon(), col_bone())
+                        }
+                    }
+                    // Exact blood-lang.org signature tagline with solid red ink stamps!
+                    v.row("lead", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.text("l1", "download", lead_st)
+                        draw_stamp(mut v, "st1", "STUPIDLY FAST", col_crimson(), col_bg())
+                        v.text("l2", "media with", lead_st)
+                        draw_stamp(mut v, "st2", "YT-DLP", col_crimson(), col_bg())
+                        v.text("l3", "+", lead_st)
+                        draw_stamp(mut v, "st3", "FFMPEG", col_crimson(), col_bg())
+                        v.text("l4", "·", dim_st)
+                        v.text("l5", "native blood ui", body_st)
+                    }
+                }
+                v.space()
+                v.canvas("ecg", ui.Size { w: 180.0, h: 36.0 }, |mut c, _| {
+                    paint_ecg_pulse(t_now, is_busy, mut c)
+                })
+                v.decorative()
+                draw_flat_btn(mut v, "fs_btn", if s.fullscreen { "window" } else { "full" }, .ToggleFullscreen)
+                draw_flat_btn(mut v, "open_dir", "open folder", .OpenFolder)
+            }
+
+            // Open hairline telemetry strip with [data-spot] gliding workers indicator
+            v.col("stats_band", ui.Box { w: .Fill, h: .Hug, style: stat_wrap_st, gap: 10.0 }) { mut v =>
+                v.rect("s_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+                v.row("stats", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 28.0 }) { mut v =>
+                    draw_stat_inline(mut v, "st_active", "active", s.odo_active, if is_busy { col_crimson_hot() } else { col_bone() }, is_busy)
+                    draw_stat_inline(mut v, "st_queued", "queued", s.odo_queued, col_bone(), false)
+                    draw_stat_inline(mut v, "st_done", "done", s.odo_done, col_ok(), false)
+                    draw_stat_inline(mut v, "st_hist", "history", s.odo_hist, col_muted(), false)
+                    v.space()
+                    v.row("par_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                        v.text("par_lbl", "workers:", dim_st)
+                        v.col("par_tabs", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.row("par_row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: WRK_GAP }) { mut v =>
+                                draw_spot_tab(mut v, "par1", "1X", s.max_parallel == 1, .SetParallel(1))
+                                draw_spot_tab(mut v, "par2", "2X", s.max_parallel == 2, .SetParallel(2))
+                                draw_spot_tab(mut v, "par3", "3X", s.max_parallel == 3, .SetParallel(3))
+                            }
+                            v.canvas("par_spot", ui.Size { w: 76.0, h: 4.0 }, |mut c, _| {
+                                paint_spot_track(wsx, wsw, false, mut c)
+                            })
+                            v.decorative()
+                        }
+                    }
+                }
+                v.rect("s_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+            }
+
+            // Minimal command box inspired directly by `.start-command` in home-preview.css
+            v.col("composer", ui.Box { w: .Fill, h: .Hug, style: comp_wrap_st, gap: 12.0 }) { mut v =>
+                v.row("cmd_box", ui.Box { w: .Fill, h: .Hug, style: cmd_st, align: .Center, gap: 10.0 }) { mut v =>
+                    draw_caret(mut v, "prompt", col_crimson())
+                    v.field("url", "paste any youtube, tiktok, instagram, twitch, or x link...", s.url_input, ui.FieldSpec { style: field_bare_st }) { move next =>
+                        Msg.UrlChanged(move next)
+                    }
+                    v.on_key(.Enter, ui.Mods {}, .Enqueue)
+                    draw_link_action(mut v, "paste", "paste", false, .PasteUrl)
+                    draw_primary_btn(mut v, "go", "DOWNLOAD", .Enqueue)
+                }
+
+                // Format tabs with true blood-lang.org `[data-spot]` gliding crimson spring bar!
+                v.row("fmt_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 20.0 }) { mut v =>
+                    v.col("fmt_tabs", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.row("fmt_items", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: FMT_GAP }) { mut v =>
+                            draw_spot_tab(mut v, "f_best", preset_short(.BestMp4), s.preset == .BestMp4, .SetPreset(.BestMp4))
+                            draw_spot_tab(mut v, "f_1080", preset_short(.Video1080), s.preset == .Video1080, .SetPreset(.Video1080))
+                            draw_spot_tab(mut v, "f_720", preset_short(.Video720), s.preset == .Video720, .SetPreset(.Video720))
+                            draw_spot_tab(mut v, "f_mp3", preset_short(.AudioMp3), s.preset == .AudioMp3, .SetPreset(.AudioMp3))
+                            draw_spot_tab(mut v, "f_m4a", preset_short(.AudioM4a), s.preset == .AudioM4a, .SetPreset(.AudioM4a))
+                        }
+                        v.canvas("fmt_spot", ui.Size { w: 252.0, h: 4.0 }, |mut c, _| {
+                            paint_spot_track(fsx, fsw, true, mut c)
+                        })
+                        v.decorative()
+                    }
+                    v.space()
+                    v.col("hint_col", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("hint_row", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            draw_caret(mut v, "hc", col_crimson())
+                            v.text("fmt_hint", preset_hint(s.preset), hint_txt_st)
+                        }
+                        v.canvas("hint_wipe", ui.Size { w: 320.0, h: 2.0 }, |mut c, _| {
+                            paint_ink_wipe(h_prog, col_crimson(), mut c)
+                        })
+                        v.decorative()
+                    }
+                }
+
+                // Options row: tight checkboxes on left + quick save-to folders on right
+                v.row("opts", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }) { mut v =>
+                    v.row("chk_group", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 18.0 }) { mut v =>
+                        draw_editorial_check(mut v, "subs", "subtitles", s.subtitles, .ToggleSubs)
+                        draw_editorial_check(mut v, "thumb", "thumbnail", s.embed_thumb, .ToggleThumb)
+                        draw_editorial_check(mut v, "pl", "playlist", s.playlist, .TogglePlaylist)
+                    }
+                    v.space()
+                    v.text("dest_lbl", "save to:", dim_st)
+                    draw_link_action(mut v, "q_dl", "downloads", false, .SetDestDownloads)
+                    draw_link_action(mut v, "q_vid", "videos", false, .SetDestVideos)
+                    draw_link_action(mut v, "q_mus", "music", false, .SetDestMusic)
+                    v.field("out", "output folder", s.output_dir, ui.FieldSpec { w: .Fixed { pt: 280.0 }, h: .Fixed { pt: 28.0 }, style: path_field_st }) { move next =>
+                        Msg.OutDirChanged(move next)
+                    }
+                }
+
+                if !s.notice.is_empty() {
+                    let n_col = if s.notice_is_error { col_err() } else { col_ok() }
+                    let n_row_st = v.style(ui.Style {
+                        opacity: 0.25 + 0.75 * ui.clamp01(n_prog),
+                        animate: true,
+                        fade_enter: true,
+                        fade_exit: true,
+                        enter_dy: 6.0,
+                        transition: spring_crisp(),
+                    })
+                    let n_st = v.style(ui.Style { font: ui.Font.sized(11.5, FACE_MONO_REG), color: .Some(n_col) })
+                    v.col("notice_wrap", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.row("notice_row", ui.Box { w: .Fill, h: .Hug, style: n_row_st, align: .Center, gap: 7.0 }) { mut v =>
+                            draw_caret(mut v, "nc", n_col)
+                            v.text("notice", s.notice, n_st)
+                        }
+                        v.canvas("notice_wipe", ui.Size { w: 420.0, h: 2.0 }, |mut c, _| {
+                            paint_ink_wipe(n_prog, n_col, mut c)
+                        })
+                        v.decorative()
+                    }
+                }
+            }
+
+            // Signature `[data-spot]` view tabs gliding smoothly on a continuous 1px baseline rule
+            v.col("tabs_wrap", ui.Box { w: .Fill, h: .Hug, style: tabs_wrap_st, gap: 4.0 }) { mut v =>
+                v.row("tabs", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: VIEW_GAP }) { mut v =>
+                    draw_spot_tab(mut v, "tab_q", "QUEUE [${s.jobs.len()}]", s.active_tab == .Queue, .SetTab(.Queue))
+                    draw_spot_tab(mut v, "tab_h", "HISTORY [${s.history.len()}]", s.active_tab == .History, .SetTab(.History))
+                    v.space()
+                    if s.active_tab == .Queue {
+                        draw_link_action(mut v, "clear_q", "clear finished", false, .ClearFinished)
+                    } else {
+                        draw_link_action(mut v, "clear_h", "clear history", true, .ClearHistory)
+                    }
+                }
+                v.canvas("tabs_spot", ui.Size { w: 1020.0, h: 4.0 }, |mut c, _| {
+                    paint_spot_track(tsx, tsw, true, mut c)
+                })
+                v.decorative()
+            }
+
+            // Open scrollable content with `.ink-pages` cross-fade transition
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill, style: list_wrap_st, gap: 0.0 }) { mut v =>
+                match s.active_tab {
+                    .Queue => {
+                        if s.jobs.len() == 0 {
+                            v.col("hero_open", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 22.0), animate: true, fade_enter: true, transition: spring_crisp() }), align: .Center, gap: 12.0 }) { mut v =>
+                                if !s.droplet_img.is_none() {
+                                    v.image("drop_hero", ui.Size { w: 210.0, h: 210.0 }, s.droplet_img)
+                                }
+                                v.row("el", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                    draw_caret(mut v, "ec", col_crimson())
+                                    v.text("e1", "paste a link above or hit", body_st)
+                                    draw_stamp(mut v, "ep", "ENTER", col_crimson(), col_bg())
+                                    v.text("e2", "to start streaming.", body_st)
+                                }
+                                v.text("sub_empty", "all downloads run non-blocking with live utf-8 metadata, speed, eta, and sqlite history.", dim_st)
+                            }
+                        } else {
+                            for i in 0..s.jobs.len() {
+                                let idx = s.jobs.len() - 1 - i
+                                draw_job_row(mut v, s.jobs[idx], t_now, s.wall_now_ns)
+                            }
+                        }
+                    }
+                    .History => {
+                        if s.history.len() == 0 {
+                            v.col("empty_h", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 28.0) }), align: .Center, gap: 10.0 }) { mut v =>
+                                v.row("el", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                    draw_caret(mut v, "ec", col_crimson())
+                                    v.text("et", "no downloads recorded yet in ${s.db_path}", body_st)
+                                }
+                            }
+                        } else {
+                            for i in 0..s.history.len() {
+                                draw_history_row(mut v, i, s.history[i])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sync_odometers(mut s: AppState, dt: f32) {
+    let active_n: u64 = 0
+    let queued_n: u64 = 0
+    let done_n: u64 = 0
+    for i in 0..s.jobs.len() {
+        let j = s.jobs[i]
+        if j.status == .Downloading || j.status == .Processing { active_n += 1 }
+        if j.status == .Queued { queued_n += 1 }
+        if j.status == .Done { done_n += 1 }
+        let target = j.progress
+        let cur = j.display_progress
+        let k = if dt * 9.0 > 1.0 { 1.0 } else { dt * 9.0 }
+        let next_p = cur + (target - cur) * k
+        let diff = if next_p > target { next_p - target } else { target - next_p }
+        s.jobs[i].display_progress = if diff < 0.001 { target } else { next_p }
+    }
+    s.active_n = active_n
+    let _ = s.odo_active.update(active_n, dt, false)
+    let _ = s.odo_queued.update(queued_n, dt, false)
+    let _ = s.odo_done.update(done_n, dt, false)
+    let _ = s.odo_hist.update(s.history.len(), dt, false)
+
+    // Advance blood-lang.org `[data-spot]` gliding crimson underlines & ink wipes
+    let (fx, fw) = fmt_tab_span(s.preset)
+    ui.motion.retarget(mut s.fmt_spot_x, fx)
+    ui.motion.retarget(mut s.fmt_spot_w, fw)
+    let _ = ui.motion.advance(mut s.fmt_spot_x, spring_spot(), dt, 0.25)
+    let _ = ui.motion.advance(mut s.fmt_spot_w, spring_spot(), dt, 0.25)
+
+    let (tx, tw) = view_tab_span(s.active_tab, s.jobs.len(), s.history.len())
+    ui.motion.retarget(mut s.tab_spot_x, tx)
+    ui.motion.retarget(mut s.tab_spot_w, tw)
+    let _ = ui.motion.advance(mut s.tab_spot_x, spring_spot(), dt, 0.25)
+    let _ = ui.motion.advance(mut s.tab_spot_w, spring_spot(), dt, 0.25)
+
+    let (wx, ww) = wrk_tab_span(s.max_parallel)
+    ui.motion.retarget(mut s.wrk_spot_x, wx)
+    ui.motion.retarget(mut s.wrk_spot_w, ww)
+    let _ = ui.motion.advance(mut s.wrk_spot_x, spring_spot(), dt, 0.25)
+    let _ = ui.motion.advance(mut s.wrk_spot_w, spring_spot(), dt, 0.25)
+
+    let _ = ui.motion.advance(mut s.view_fade, spring_ink(), dt, 0.004)
+    let _ = ui.motion.advance(mut s.hint_anim, spring_ink(), dt, 0.004)
+    let _ = ui.motion.advance(mut s.notice_anim, spring_ink(), dt, 0.004)
+}
+
+priv fn enqueue_url(mut s: AppState, raw_url: str, preset: Preset) {
+    let .Some(url) = validate_url(raw_url) else {
+        s.notice = "please paste a valid http:// or https:// url first."
+        s.notice_is_error = true
+        return
+    }
+    let id = s.next_id
+    s.next_id += 1
+    s.jobs.push(DownloadJob {
+        id,
+        url: url.clone(),
+        title: "",
+        output_dir: s.output_dir.clone(),
+        output_file: "",
+        preset,
+        subtitles: s.subtitles,
+        embed_thumb: s.embed_thumb,
+        playlist: s.playlist,
+        status: .Queued,
+        progress: 0.0,
+        display_progress: 0.0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        speed_bps: 0.0,
+        eta_s: -1,
+        started_ns: 0i64,
+        elapsed_ms: 0u64,
+        stage: "queued",
+        error_msg: "",
+    })
+    s.notice = "queued #${id}: ${url}"
+    s.notice_is_error = false
+    s.notice_anim = ui.motion.rest(0.0)
+    ui.motion.retarget(mut s.notice_anim, 1.0)
+    if s.active_tab != .Queue {
+        s.active_tab = .Queue
+        s.view_fade = ui.motion.rest(0.0)
+        ui.motion.retarget(mut s.view_fade, 1.0)
+    }
+}
+
+priv fn handle_msg(mut s: AppState, move pool_in: WorkerPool, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> WorkerPool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    let pool = move pool_in
+    let wall_ns = std.sys.Clock.wall().ns
+    match move msg {
+        .UrlChanged(v) => s.url_input = v
+        .OutDirChanged(v) => s.output_dir = v
+        .PasteUrl => {
+            match ui.engine.host_clipboard_read(s.host_handle) {
+                .Some(clip) => {
+                    let trimmed = clip.trim()
+                    if trimmed.is_empty() {
+                        s.notice = "clipboard is empty."
+                        s.notice_is_error = true
+                    } else {
+                        s.url_input = trimmed.clone()
+                        s.notice = "pasted link — press enter or click download."
+                        s.notice_is_error = false
+                    }
+                }
+                .None => {
+                    s.notice = "could not read clipboard — press ctrl+v in the url box."
+                    s.notice_is_error = true
+                }
+            }
+        }
+        .SetDestDownloads => {
+            s.output_dir = default_download_dir()
+            s.notice = "destination: downloads\\vein"
+            s.notice_is_error = false
+        }
+        .SetDestVideos => {
+            s.output_dir = default_videos_dir()
+            s.notice = "destination: videos\\vein"
+            s.notice_is_error = false
+        }
+        .SetDestMusic => {
+            s.output_dir = default_music_dir()
+            s.notice = "destination: music\\vein"
+            s.notice_is_error = false
+        }
+        .SetPreset(p) => {
+            if s.preset != p {
+                s.preset = p
+                s.hint_anim = ui.motion.rest(0.0)
+                ui.motion.retarget(mut s.hint_anim, 1.0)
+            }
+        }
+        .ToggleSubs => s.subtitles = !s.subtitles
+        .ToggleThumb => s.embed_thumb = !s.embed_thumb
+        .TogglePlaylist => s.playlist = !s.playlist
+        .SetParallel(n) => s.max_parallel = n
+        .Enqueue => {
+            let url = s.url_input.clone()
+            let preset = s.preset
+            enqueue_url(mut s, url, preset)
+            if !s.notice_is_error {
+                s.url_input = ""
+            }
+        }
+        .CancelJob(id) => {
+            pool = pool.cancel_job(mut s.jobs, id)
+            s.notice = "cancelled #${id}."
+            s.notice_is_error = false
+        }
+        .RetryJob(id) => {
+            if find_job_index(s.jobs.view_of(), id) is .Some(idx) {
+                s.jobs[idx].status = .Queued
+                s.jobs[idx].progress = 0.0
+                s.jobs[idx].display_progress = 0.0
+                s.jobs[idx].downloaded_bytes = 0
+                s.jobs[idx].total_bytes = 0
+                s.jobs[idx].speed_bps = 0.0
+                s.jobs[idx].eta_s = -1
+                s.jobs[idx].started_ns = 0i64
+                s.jobs[idx].elapsed_ms = 0u64
+                s.jobs[idx].stage = "queued"
+                s.jobs[idx].error_msg = ""
+            }
+        }
+        .RemoveJob(id) => {
+            let kept: Vec<DownloadJob> = []
+            for j in s.jobs {
+                if j.id != id { kept.push(j.clone()) }
+            }
+            s.jobs = kept
+        }
+        .OpenJobFile(id) => {
+            if find_job_index(s.jobs.view_of(), id) is .Some(idx) {
+                let fp = s.jobs[idx].output_file.clone()
+                if !fp.is_empty() {
+                    open_file_in_explorer(fp)
+                } else {
+                    open_folder_native(s.jobs[idx].output_dir)
+                }
+            }
+        }
+        .ClearFinished => {
+            let kept: Vec<DownloadJob> = []
+            for j in s.jobs {
+                if j.status == .Queued || j.status == .Downloading || j.status == .Processing {
+                    kept.push(j.clone())
+                }
+            }
+            s.jobs = kept
+        }
+        .SetTab(t) => {
+            if s.active_tab != t {
+                s.active_tab = t
+                s.view_fade = ui.motion.rest(0.0)
+                ui.motion.retarget(mut s.view_fade, 1.0)
+            }
+            if t == .History {
+                s.history = history_load(s.db_path, 100)
+            }
+        }
+        .RequeueHistory(idx) => {
+            if idx < s.history.len() {
+                let u = s.history[idx].url.clone()
+                let p = Preset.from_slug(s.history[idx].preset)
+                enqueue_url(mut s, u, p)
+            }
+        }
+        .DeleteHistory(id) => {
+            let _ = history_delete(s.db_path, id, wall_ns)
+            s.history = history_load(s.db_path, 100)
+        }
+        .ClearHistory => {
+            let _ = history_clear(s.db_path, wall_ns)
+            s.history = []
+            s.notice = "history cleared."
+            s.notice_is_error = false
+        }
+        .OpenFolder => {
+            open_folder_native(s.output_dir)
+        }
+        .ToggleFullscreen => {
+            s.fullscreen = !s.fullscreen
+            cmds.fullscreen()
+        }
+        .Quit => cmds.quit()
+    }
+    pool
+}
+
+priv fn has_queued(jobs: [DownloadJob]) -> bool {
+    for j in jobs {
+        if j.status == .Queued { return true }
+    }
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { ui.WindowHost, VeinChrome } {
+        run_main()
+    }
+}
+
+priv fn run_main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.WindowHost, VeinChrome } {
+    let args = std.os.args()
+    if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
+        std.sys.Stdio.eprintln("vein ${VERSION}")
+        return 0
+    }
+    if args.len() > 0 && args[0] == "--selftest-history" {
+        let tdb = if args.len() > 1 { args[1].clone() } else { default_history_db() }
+        let tnow = std.sys.Clock.wall().ns
+        let ok_init = history_init(tdb, tnow)
+        let ok_clear = history_clear(tdb, tnow)
+        let ok_rec = history_record(tdb, "https://example.com/v1", "Test Video", "Best MP4", "C:\\out.mp4", "Done", 4320u64, tnow)
+        let rows = history_load(tdb, 10)
+        let ok_load = rows.len() == 1 && rows[0].title == "Test Video" && rows[0].elapsed_ms == 4320u64
+        let ok_del = if rows.len() > 0 { history_delete(tdb, rows[0].id, tnow) } else { false }
+        let ok_empty = history_load(tdb, 10).len() == 0
+        std.sys.Stdio.eprintln("selftest init=${ok_init} clear=${ok_clear} rec=${ok_rec} load=${ok_load} del=${ok_del} empty=${ok_empty} len=${rows.len()}")
+        return if ok_init && ok_clear && ok_rec && ok_load && ok_del && ok_empty { 0u8 } else { 1u8 }
+    }
+    let headless_out = ""
+    let screenshot_path = ""
+    let frameless = false
+    let headless_frames: u64 = 12
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--headless-render" && i + 1 < args.len() {
+            headless_out = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--screenshot" && i + 1 < args.len() {
+            screenshot_path = args[i + 1].clone()
+            i += 1
+        } else if args[i] == "--frameless" {
+            frameless = true
+        } else if args[i] == "--frames" && i + 1 < args.len() {
+            headless_frames = try { std.num.parse_u64(args[i + 1])? } catch {
+                std.Malformed { .. } => 12
+                std.Overflow { .. } => 12
+            }
+            i += 1
+        }
+        i += 1
+    }
+
+    // Extract bundled official blood-lang.org fonts (Anton + OpenMono Regular/Bold) once on launch
+    let font_paths = ensure_embedded_fonts()
+
+    let db_path = default_history_db()
+    let cache_dir = default_cache_dir()
+    let use_aria2c = detect_aria2c()
+    let wall_ns = std.sys.Clock.wall().ns
+    let _ = history_init(db_path, wall_ns)
+    let init_hist = history_load(db_path, 100)
+    let init_hist_len = init_hist.len()
+    let rgba_buf: Vec<u8> = Vec.with_capacity<u8>(DROPLET_DIM * DROPLET_DIM * 4)
+
+    let (init_fx, init_fw) = fmt_tab_span(.BestMp4)
+    let (init_tx, init_tw) = view_tab_span(.Queue, 0, init_hist_len)
+    let (init_wx, init_ww) = wrk_tab_span(2)
+
+    let state = AppState {
+        url_input: "",
+        output_dir: default_download_dir(),
+        preset: .BestMp4,
+        subtitles: false,
+        embed_thumb: true,
+        playlist: false,
+        max_parallel: 2,
+        active_tab: .Queue,
+        next_id: 1,
+        notice: "",
+        notice_is_error: false,
+        jobs: [],
+        history: init_hist,
+        yt_dlp_bin: "yt-dlp",
+        use_aria2c,
+        cache_dir,
+        db_path,
+        anim_t: 0.0,
+        intro_t: 0.0,
+        wall_now_ns: wall_ns,
+        active_n: 0,
+        frameless,
+        fullscreen: false,
+        fmt_spot_x: ui.motion.rest(init_fx),
+        fmt_spot_w: ui.motion.rest(init_fw),
+        tab_spot_x: ui.motion.rest(init_tx),
+        tab_spot_w: ui.motion.rest(init_tw),
+        wrk_spot_x: ui.motion.rest(init_wx),
+        wrk_spot_w: ui.motion.rest(init_ww),
+        view_fade: ui.motion.rest(1.0),
+        hint_anim: ui.motion.rest(1.0),
+        notice_anim: ui.motion.rest(1.0),
+        odo_active: ui.kit.Odometer.new(0, 3, 0.35),
+        odo_queued: ui.kit.Odometer.new(0, 3, 0.35),
+        odo_done: ui.kit.Odometer.new(0, 3, 0.35),
+        odo_hist: ui.kit.Odometer.new(init_hist_len, 4, 0.35),
+        host_handle: 0u64,
+        droplet_img: ui.ImageId.none(),
+    }
+
+    if !headless_out.is_empty() {
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(ui.BackingScale.Retina2x)
+        defer r.close()
+        install_fonts(mut r, font_paths)
+        state.intro_t = 1.0
+        for f in 0..headless_frames {
+            state.anim_t = 0.8 + f.to_f32() * 0.06
+            render_liquid_blood_frame(mut rgba_buf, state.anim_t, state.active_n > 0)
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, "VEIN", 1120.0, 760.0)
+            r.reconcile_windows()
+            state.droplet_img = upload_droplet_frame(mut r, state.droplet_img, rgba_buf.view_of())
+            sync_odometers(mut state, 0.016)
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => break
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw(state, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let _ = move msg
+                        let sink = r.begin_on_any(slot)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => pump = .Done
+                }
+            }
+        }
+        if !screenshot_path.is_empty() {
+            let leased = r.take_slot(0u64)
+            if move leased is .Some(lw) {
+                let saved = lw.sh.screenshot(screenshot_path)
+                r.restore_slot(0u64, move lw)
+                std.sys.Stdio.eprintln("vein screenshot saved=${saved} -> ${screenshot_path}")
+            }
+        }
+        std.sys.Stdio.eprintln("vein headless check ok (${headless_frames} frames)")
+        return 0u8
+    }
+
+    let pool = WorkerPool.empty()
+    defer pool.shutdown()
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    install_fonts(mut r, font_paths)
+    r.set_idle_wait_ms(20)
+    let start_ns = std.sys.Clock.wall().ns
+    let last_ns = start_ns
+    let last_drop_t: f32 = -1.0
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        let now_ns = std.sys.Clock.wall().ns
+        state.wall_now_ns = now_ns
+        let dt_ns = if now_ns > last_ns { now_ns - last_ns } else { 0i64 }
+        last_ns = now_ns
+        let raw_dt = dt_ns.to_f64() / 1_000_000_000.0
+        let dt: f32 = if raw_dt > 0.05 { 0.05 } else if raw_dt < 0.001 { 0.016 } else { raw_dt.to_f32() }
+        let elapsed_ns = if now_ns > start_ns { now_ns - start_ns } else { 0i64 }
+        state.anim_t = (elapsed_ns.to_f64() / 1_000_000_000.0).to_f32()
+        state.intro_t = state.anim_t
+
+        if pool.active_count() > 0 || has_queued(state.jobs.view_of()) {
+            let (next_pool, dirty) = (move pool).tick(mut state.jobs, state.yt_dlp_bin, state.use_aria2c, state.cache_dir, state.db_path, state.max_parallel, now_ns)
+            pool = move next_pool
+            if dirty {
+                state.history = history_load(state.db_path, 100)
+            }
+        }
+        sync_odometers(mut state, dt)
+        r.invalidate_all()
+        r.wake_now()
+
+        r.sh.clear()
+        if state.frameless {
+            r.sh.window_with(ui.app.MAIN, "VEIN", ui.app.WindowSpec {
+                kind: .FloatingPanel {
+                    size: ui.app.Size.new(1120.0, 760.0),
+                    focus: .Activating,
+                    close: .Close,
+                    visible: true,
+                },
+            })
+        } else {
+            r.sh.window(ui.app.MAIN, "VEIN", 1120.0, 760.0)
+        }
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+            let _ = VeinChrome.apply()
+        }
+        state.host_handle = r.window_handle(ui.app.MAIN)
+
+        // Pixel-art 3D droplet: ~24 FPS when hero is visible, throttled to ~8 FPS while downloading
+        let drop_interval: f32 = if state.active_n > 0 { 0.125 } else { 0.042 }
+        if state.droplet_img.is_none() || (state.anim_t - last_drop_t) >= drop_interval {
+            render_liquid_blood_frame(mut rgba_buf, state.anim_t, state.active_n > 0)
+            state.droplet_img = upload_droplet_frame(mut r, state.droplet_img, rgba_buf.view_of())
+            last_drop_t = state.anim_t
+        }
+
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(state, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    pool = handle_msg(mut state, move pool, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                    r.invalidate_all()
+                }
+                .ShellChange { .. } => pump = .Done
+            }
+        }
+        clean = true
+    }
+    0u8
+}

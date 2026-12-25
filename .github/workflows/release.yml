@@ -1,0 +1,77 @@
+name: Release
+
+# Release by pushing v<version>, matching package.blood.
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        run: |
+          $version = (Select-String -Path package.blood -Pattern '^\s*version:\s*"(.+)"').Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") {
+            Write-Error "Tag $env:TAG must match package.blood version v$version"
+            exit 1
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "NAME=vein-$version-windows-x64" >> $env:GITHUB_ENV
+
+      - name: Install the Blood version in package.lock
+        run: |
+          $blood = (Select-String -Path package.lock -Pattern 'ref: "refs/tags/v(.+)"').Matches[0].Groups[1].Value
+          $url = "https://raw.githubusercontent.com/anomalyco/blood/v$blood/tools/install/install.ps1"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\install-blood.ps1"
+          & "$env:RUNNER_TEMP\install-blood.ps1" -Version $blood
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Python tools
+        run: pip install pillow fonttools brotli
+
+      - name: Check
+        run: |
+          blood pkg fetch
+          blood check
+          git diff --exit-code -- package.lock
+          blood test
+
+      - name: Package
+        run: |
+          scripts/release.ps1
+          Copy-Item "dist\$env:NAME\SHA256SUMS.txt" dist\SHA256SUMS.txt
+
+      # Lets anyone check a download: gh attestation verify <zip> -R <owner>/vein
+      - name: Attest build
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ env.NAME }}.zip
+
+      - name: Publish release
+        run: |
+          gh release create $env:TAG "dist/$env:NAME.zip" dist/SHA256SUMS.txt `
+            --verify-tag --title "VEIN $env:VERSION" --generate-notes

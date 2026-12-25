@@ -1,0 +1,505 @@
+namespace vein
+
+pub linear struct ActiveWorker {
+    pub job_id: u64
+    pub child: std.sys.IoChild
+    pub out_pending: std.bytes.Bytes
+    pub err_pending: std.bytes.Bytes
+    pub last_error: str
+}
+
+/// Fixed 3-slot linear pool supporting 1..3 concurrent yt-dlp downloads with zero lock overhead.
+pub linear struct WorkerPool {
+    pub w0: Option<ActiveWorker>
+    pub w1: Option<ActiveWorker>
+    pub w2: Option<ActiveWorker>
+}
+
+pub fn WorkerPool.empty() -> WorkerPool {
+    WorkerPool { w0: .None, w1: .None, w2: .None }
+}
+
+pub fn WorkerPool.active_count(p: WorkerPool) -> u64 {
+    let n: u64 = 0
+    if p.w0 is .Some(_) { n += 1 }
+    if p.w1 is .Some(_) { n += 1 }
+    if p.w2 is .Some(_) { n += 1 }
+    n
+}
+
+priv fn abort_worker(move w: ActiveWorker) needs { std.sys.Process } {
+    let ActiveWorker { child, .. } = move w
+    child.abort()
+}
+
+pub fn WorkerPool.shutdown(move p: WorkerPool) needs { std.sys.Process } {
+    let WorkerPool { w0, w1, w2 } = move p
+    if move w0 is .Some(w) { abort_worker(move w) }
+    if move w1 is .Some(w) { abort_worker(move w) }
+    if move w2 is .Some(w) { abort_worker(move w) }
+}
+
+priv fn pop_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let view = pending.view_of()
+    let found: Option<u64> = for i in 0..view.len() {
+        if view[i] == '\n' {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(nl_pos) = found else { return .None }
+    let end = if nl_pos > 0 && view[nl_pos - 1] == '\r' { nl_pos - 1 } else { nl_pos }
+    let line = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        line.push_byte(view[i])
+    }
+    let rest = std.bytes.Bytes.with_capacity(view.len() - nl_pos - 1)
+    for i in (nl_pos + 1)..view.len() {
+        rest.push_byte(view[i])
+    }
+    pending = move rest
+    try { .Some(line.to_str()?) } catch { std.Malformed { .. } => .Some("") }
+}
+
+priv fn find_job_index(jobs: [DownloadJob], id: u64) -> Option<u64> {
+    for i in 0..jobs.len() {
+        if jobs[i].id == id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn apply_update(mut jobs: Vec<DownloadJob>, job_id: u64, move update: ProgressUpdate, mut last_error: str) {
+    let .Some(idx) = find_job_index(jobs.view_of(), job_id) else { return }
+    match move update {
+        .None => ()
+        .Meta { title } => {
+            if !title.is_empty() {
+                jobs[idx].title = title
+            }
+            if jobs[idx].downloaded_bytes == 0 && jobs[idx].status == .Downloading {
+                jobs[idx].stage = "Preparing stream..."
+            }
+        }
+        .Stage { text } => {
+            if jobs[idx].downloaded_bytes == 0 && jobs[idx].status == .Downloading {
+                jobs[idx].stage = text
+            }
+        }
+        .Processing => {
+            if jobs[idx].status == .Downloading {
+                jobs[idx].status = .Processing
+                jobs[idx].progress = 0.99
+                jobs[idx].stage = "FFmpeg post-processing..."
+            }
+        }
+        .Progress { status, downloaded, total, speed_bps, eta_s, title, filename } => {
+            if status == "finished" {
+                jobs[idx].status = .Processing
+                jobs[idx].progress = 1.0
+                jobs[idx].stage = "FFmpeg post-processing..."
+            } else {
+                jobs[idx].status = .Downloading
+                jobs[idx].stage = ""
+            }
+            if downloaded > 0 {
+                jobs[idx].downloaded_bytes = downloaded
+            }
+            if total > 0 {
+                jobs[idx].total_bytes = total
+                let eff_dl = if downloaded > 0 { downloaded } else { jobs[idx].downloaded_bytes }
+                if eff_dl > 0 {
+                    let ratio = eff_dl.to_f64() / total.to_f64()
+                    jobs[idx].progress = if ratio > 1.0 { 1.0 } else if ratio < 0.0 { 0.0 } else { ratio.to_f32() }
+                }
+            }
+            jobs[idx].speed_bps = speed_bps
+            jobs[idx].eta_s = eta_s
+            if !title.is_empty() {
+                jobs[idx].title = title
+            }
+            if !filename.is_empty() {
+                jobs[idx].output_file = filename
+            }
+        }
+        .Done { title, filepath } => {
+            if !title.is_empty() { jobs[idx].title = title }
+            if !filepath.is_empty() { jobs[idx].output_file = filepath }
+            jobs[idx].progress = 1.0
+            jobs[idx].stage = "Completed"
+        }
+        .ErrorLine { message } => {
+            last_error = message.clone()
+            jobs[idx].error_msg = message
+            jobs[idx].stage = "Error"
+        }
+    }
+}
+
+priv fn drain_worker_pipes(mut w: ActiveWorker, mut jobs: Vec<DownloadJob>) {
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    // Poll stdout non-blockingly (1 ms budget)
+    for _ in 0..4u64 {
+        chunk.clear()
+        let n = try { w.child.read_stdout_within(mut chunk, 1000000)? } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { break }
+        w.out_pending.push_bytes(chunk.view_of())
+        while pop_line(mut w.out_pending) is .Some(line) {
+            if !line.is_empty() {
+                let upd = parse_ytdlp_line(line)
+                apply_update(mut jobs, w.job_id, move upd, mut w.last_error)
+            }
+        }
+    }
+    // Poll stderr non-blockingly (1 ms budget)
+    for _ in 0..2u64 {
+        chunk.clear()
+        let n = try { w.child.read_stderr_within(mut chunk, 1000000)? } catch {
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { break }
+        w.err_pending.push_bytes(chunk.view_of())
+        while pop_line(mut w.err_pending) is .Some(line) {
+            if !line.is_empty() {
+                let upd = parse_ytdlp_line(line)
+                if upd is .None {
+                    if line.contains("ERROR") || line.contains("error") {
+                        w.last_error = line.clone()
+                    }
+                } else {
+                    apply_update(mut jobs, w.job_id, move upd, mut w.last_error)
+                }
+            }
+        }
+    }
+}
+
+priv fn finalize_finished_job(
+    mut jobs: Vec<DownloadJob>,
+    job_id: u64,
+    ok: bool,
+    fallback_err: str,
+    db_path: str,
+    wall_ns: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(idx) = find_job_index(jobs.view_of(), job_id) else { return false }
+    let elapsed_ns = if jobs[idx].started_ns > 0 && wall_ns > jobs[idx].started_ns {
+        wall_ns - jobs[idx].started_ns
+    } else {
+        0i64
+    }
+    let elapsed_ms = (elapsed_ns / 1_000_000i64).to_u64()
+    jobs[idx].elapsed_ms = elapsed_ms
+    if ok {
+        jobs[idx].status = .Done
+        jobs[idx].progress = 1.0
+        jobs[idx].speed_bps = 0.0
+        jobs[idx].eta_s = 0
+        if jobs[idx].total_bytes > 0 {
+            jobs[idx].downloaded_bytes = jobs[idx].total_bytes
+        }
+        jobs[idx].stage = "Saved"
+    } else {
+        jobs[idx].status = .Failed
+        jobs[idx].speed_bps = 0.0
+        jobs[idx].eta_s = -1
+        jobs[idx].stage = "Failed"
+        if jobs[idx].error_msg.is_empty() {
+            jobs[idx].error_msg = if fallback_err.is_empty() { "yt-dlp exited with an error" } else { fallback_err.clone() }
+        }
+    }
+    let title = if jobs[idx].title.is_empty() { jobs[idx].url.clone() } else { jobs[idx].title.clone() }
+    let file_path = if jobs[idx].output_file.is_empty() { jobs[idx].output_dir.clone() } else { jobs[idx].output_file.clone() }
+    let _ = history_record(
+        db_path,
+        jobs[idx].url,
+        title,
+        jobs[idx].preset.label(),
+        file_path,
+        jobs[idx].status.label(),
+        elapsed_ms,
+        wall_ns,
+    )
+    true
+}
+
+priv fn poll_one_slot(
+    move slot: Option<ActiveWorker>,
+    mut jobs: Vec<DownloadJob>,
+    db_path: str,
+    wall_ns: i64,
+    mut history_dirty: bool,
+) -> Option<ActiveWorker> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(w) = move slot else { return .None }
+    drain_worker_pipes(mut w, mut jobs)
+    let exited: Option<std.sys.Exit> = try { w.child.try_wait()? } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if exited is .Some(ex) {
+        drain_worker_pipes(mut w, mut jobs)
+        let ok = ex is .Code { code: 0 }
+        let ActiveWorker { job_id, child, last_error, .. } = move w
+        let _ = child.close_exit() catch { std.sys.IoError { .. } => ex }
+        if finalize_finished_job(mut jobs, job_id, ok, last_error, db_path, wall_ns) {
+            history_dirty = true
+        }
+        return .None
+    }
+    .Some(move w)
+}
+
+priv fn spawn_worker_for_job(job: DownloadJob, yt_dlp_bin: str, use_aria2c: bool, cache_dir: str) -> Result<ActiveWorker, str> needs { std.sys.Fs, std.sys.Process } {
+    let _ = std.sys.Fs.make_dir_all(job.output_dir) catch {
+        std.sys.IoError { .. } => ()
+    }
+    if !cache_dir.is_empty() {
+        let _ = std.sys.Fs.make_dir_all(cache_dir) catch {
+            std.sys.IoError { .. } => ()
+        }
+    }
+    let cmd = std.sys.command(yt_dlp_bin)
+    let argv = build_ytdlp_args(job, use_aria2c, cache_dir)
+    for i in 0..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => return .Err("failed to launch yt-dlp (check PATH)")
+    }
+    .Ok(ActiveWorker {
+        job_id: job.id,
+        child: move child,
+        out_pending: std.bytes.Bytes.new(),
+        err_pending: std.bytes.Bytes.new(),
+        last_error: "",
+    })
+}
+
+priv fn start_next_queued(
+    mut jobs: Vec<DownloadJob>,
+    yt_dlp_bin: str,
+    use_aria2c: bool,
+    cache_dir: str,
+    db_path: str,
+    wall_ns: i64,
+    mut history_dirty: bool,
+) -> Option<ActiveWorker> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for i in 0..jobs.len() {
+        if jobs[i].status == .Queued {
+            match spawn_worker_for_job(jobs[i], yt_dlp_bin, use_aria2c, cache_dir) {
+                .Ok(w) => {
+                    jobs[i].status = .Downloading
+                    jobs[i].started_ns = wall_ns
+                    jobs[i].elapsed_ms = 0u64
+                    jobs[i].stage = "Starting yt-dlp..."
+                    jobs[i].error_msg = ""
+                    return .Some(move w)
+                }
+                .Err(msg) => {
+                    jobs[i].status = .Failed
+                    jobs[i].stage = "Launch failed"
+                    jobs[i].error_msg = msg
+                    let _ = history_record(
+                        db_path,
+                        jobs[i].url,
+                        jobs[i].url,
+                        jobs[i].preset.label(),
+                        jobs[i].output_dir,
+                        "Failed",
+                        0u64,
+                        wall_ns,
+                    )
+                    history_dirty = true
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn WorkerPool.tick(
+    move p: WorkerPool,
+    mut jobs: Vec<DownloadJob>,
+    yt_dlp_bin: str,
+    use_aria2c: bool,
+    cache_dir: str,
+    db_path: str,
+    max_parallel: u64,
+    wall_ns: i64,
+) -> (WorkerPool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let history_dirty = false
+    let WorkerPool { w0, w1, w2 } = move p
+    let s0 = poll_one_slot(move w0, mut jobs, db_path, wall_ns, mut history_dirty)
+    let s1 = poll_one_slot(move w1, mut jobs, db_path, wall_ns, mut history_dirty)
+    let s2 = poll_one_slot(move w2, mut jobs, db_path, wall_ns, mut history_dirty)
+
+    let cap = if max_parallel < 1 { 1u64 } else if max_parallel > 3 { 3u64 } else { max_parallel }
+    let active: u64 = 0
+    if s0 is .Some(_) { active += 1 }
+    if s1 is .Some(_) { active += 1 }
+    if s2 is .Some(_) { active += 1 }
+
+    let n0: Option<ActiveWorker> = match move s0 {
+        .Some(w) => .Some(move w)
+        .None => if active < cap {
+            let started = start_next_queued(mut jobs, yt_dlp_bin, use_aria2c, cache_dir, db_path, wall_ns, mut history_dirty)
+            if started is .Some(_) { active += 1 }
+            move started
+        } else {
+            .None
+        }
+    }
+    let n1: Option<ActiveWorker> = match move s1 {
+        .Some(w) => .Some(move w)
+        .None => if active < cap {
+            let started = start_next_queued(mut jobs, yt_dlp_bin, use_aria2c, cache_dir, db_path, wall_ns, mut history_dirty)
+            if started is .Some(_) { active += 1 }
+            move started
+        } else {
+            .None
+        }
+    }
+    let n2: Option<ActiveWorker> = match move s2 {
+        .Some(w) => .Some(move w)
+        .None => if active < cap {
+            start_next_queued(mut jobs, yt_dlp_bin, use_aria2c, cache_dir, db_path, wall_ns, mut history_dirty)
+        } else {
+            .None
+        }
+    }
+    (WorkerPool { w0: move n0, w1: move n1, w2: move n2 }, history_dirty)
+}
+
+priv fn cancel_slot(move slot: Option<ActiveWorker>, target_id: u64) -> (Option<ActiveWorker>, bool) needs { std.sys.Process } {
+    let .Some(w) = move slot else { return (.None, false) }
+    if w.job_id == target_id {
+        abort_worker(move w)
+        (.None, true)
+    } else {
+        (.Some(move w), false)
+    }
+}
+
+pub fn WorkerPool.cancel_job(move p: WorkerPool, mut jobs: Vec<DownloadJob>, job_id: u64) -> WorkerPool needs { std.sys.Process } {
+    let WorkerPool { w0, w1, w2 } = move p
+    let (s0, h0) = cancel_slot(move w0, job_id)
+    let (s1, h1) = cancel_slot(move w1, job_id)
+    let (s2, h2) = cancel_slot(move w2, job_id)
+    let _ = h0 || h1 || h2
+    if find_job_index(jobs.view_of(), job_id) is .Some(idx) {
+        jobs[idx].status = .Cancelled
+        jobs[idx].speed_bps = 0.0
+        jobs[idx].eta_s = -1
+        jobs[idx].stage = "Cancelled"
+    }
+    WorkerPool { w0: move s0, w1: move s1, w2: move s2 }
+}
+
+pub fn open_folder_native(path: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => () }
+    let cmd = std.sys.command("explorer.exe")
+    std.sys.arg(mut cmd, path)
+    let launched = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => return ()
+    }
+    match launched.detach() {
+        .Ok(_) => ()
+        .Err(de) => {
+            let std.sys.IoDetachError { child, .. } = move de
+            child.abort()
+        }
+    }
+}
+
+pub fn open_file_in_explorer(path: str) needs { std.sys.Process } {
+    if path.is_empty() { return () }
+    let cmd = std.sys.command("explorer.exe")
+    std.sys.arg(mut cmd, "/select,${path}")
+    let launched = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => return ()
+    }
+    match launched.detach() {
+        .Ok(_) => ()
+        .Err(de) => {
+            let std.sys.IoDetachError { child, .. } = move de
+            child.abort()
+        }
+    }
+}
+
+pub fn default_download_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(home) {
+        return "${home}\\Downloads\\vein"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return "${home}/Downloads/vein"
+    }
+    "downloads"
+}
+
+pub fn default_videos_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(home) {
+        return "${home}\\Videos\\vein"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return "${home}/Videos/vein"
+    }
+    "videos"
+}
+
+pub fn default_music_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(home) {
+        return "${home}\\Music\\vein"
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        return "${home}/Music/vein"
+    }
+    "music"
+}
+
+/// Probes once on launch whether `aria2c` is installed on PATH.
+pub fn detect_aria2c() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("aria2c")
+    std.sys.arg(mut cmd, "--version")
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    try {
+        let ex = child.close_exit()?
+        ex is .Code { code: 0 }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn default_cache_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = if std.sys.Env.var("LOCALAPPDATA") is .Some(base) {
+        "${base}\\vein\\ytdlp-cache"
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        "${home}/.cache/vein/ytdlp-cache"
+    } else {
+        ".vein_cache"
+    }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    dir
+}
+
+pub fn default_history_db() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = if std.sys.Env.var("LOCALAPPDATA") is .Some(base) {
+        "${base}\\vein"
+    } else if std.sys.Env.var("HOME") is .Some(home) {
+        "${home}/.local/share/vein"
+    } else {
+        ".vein"
+    }
+    let _ = std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(_) {
+        "${dir}\\history.db"
+    } else {
+        "${dir}/history.db"
+    }
+}

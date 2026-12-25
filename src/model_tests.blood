@@ -1,0 +1,96 @@
+namespace vein
+
+test "validate_url accepts http and https only" {
+    assert validate_url("  https://example.com/watch?v=1  ") is .Some("https://example.com/watch?v=1")
+    assert validate_url("http://localhost:8080/video") is .Some("http://localhost:8080/video")
+    assert validate_url("") is .None
+    assert validate_url("ftp://example.com/file") is .None
+    assert validate_url("https://a.com\n--exec evil") is .None
+}
+
+test "parse_ytdlp_line parses meta, stage, progress, done, processing, and error" {
+    let m = parse_ytdlp_line("VEIN_META|My First Video")
+    assert m is .Meta { title: "My First Video" }
+
+    let st = parse_ytdlp_line("[youtube] [jsc:deno] Solving JS challenges using deno")
+    assert st is .Stage { text: "Solving JS challenge..." }
+
+    let st2 = parse_ytdlp_line("[youtube] abc: Downloading webpage")
+    assert st2 is .Stage { text: "Fetching metadata..." }
+
+    let p = parse_ytdlp_line("VEIN|downloading|524288|1048576|NA|2097152.0|12.0|Sample Video|out.mp4")
+    assert p is .Progress { downloaded: 524288, total: 1048576, eta_s: 12, .. }
+
+    let d = parse_ytdlp_line("VEIN_DONE|Sample Video|C:\\Downloads\\Sample.mp4")
+    assert d is .Done { title: "Sample Video", .. }
+
+    assert parse_ytdlp_line("[Merger] Merging formats into \"out.mp4\"") is .Processing
+    assert parse_ytdlp_line("ERROR: Video unavailable") is .ErrorLine { .. }
+}
+
+test "build_ytdlp_args handles mp3, subtitles, thumbnail, and playlist" {
+    let job = DownloadJob {
+        id: 1,
+        url: "https://example.com/v",
+        title: "",
+        output_dir: "C:\\Downloads\\bdlp",
+        output_file: "",
+        preset: .AudioMp3,
+        subtitles: true,
+        embed_thumb: true,
+        playlist: true,
+        status: .Queued,
+        progress: 0.0,
+        display_progress: 0.0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        speed_bps: 0.0,
+        eta_s: -1,
+        started_ns: 0i64,
+        elapsed_ms: 0u64,
+        stage: "Queued",
+        error_msg: "",
+    }
+    let args = build_ytdlp_args(job, false, "C:\\cache")
+    assert args.contains("--no-quiet")
+    assert args.contains("--no-mtime")
+    assert args.contains("--concurrent-fragments")
+    assert args.contains("--http-chunk-size")
+    assert args.contains("--buffer-size")
+    assert args.contains("--cache-dir")
+    assert args.contains("--encoding")
+    assert args.contains("utf-8")
+    assert args.contains("--yes-playlist")
+    assert args.contains("--audio-format")
+    assert args.contains("mp3")
+    assert args.contains("--embed-thumbnail")
+    assert args.contains("--write-subs")
+    assert args.contains("--")
+
+    let aria_args = build_ytdlp_args(job, true, "")
+    assert aria_args.contains("--downloader")
+    assert aria_args.contains("aria2c")
+    assert aria_args.contains("--downloader-args")
+}
+
+test "format helpers produce clean strings" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(2048) == "2 KiB"
+    assert format_bytes(1572864) == "1.5 MiB"
+    assert format_eta(-1) == "--:--"
+    assert format_eta(84) == "01:24"
+    assert format_eta(3665) == "1:01:05"
+    assert format_percent(0.456) == "45.6%"
+    assert format_duration_ms(800) == "0.8s"
+    assert format_duration_ms(4320) == "4.3s"
+    assert format_duration_ms(72000) == "1m 12s"
+}
+
+test "fuzz parse_ytdlp_line never crashes on arbitrary text" (seed: u64, mut random: std.Tape) {
+    let s = random.utf8(120)
+    let u = parse_ytdlp_line(s)
+    match u {
+        .Progress { downloaded, total, .. } => assert downloaded <= std.u64.MAX && total <= std.u64.MAX
+        _ => assert true
+    }
+}

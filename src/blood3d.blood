@@ -1,0 +1,270 @@
+namespace vein
+
+// Real-time raymarched 3D liquid-blood droplet rendered as crisp Bayer 4x4 ordered-dithered
+// pixel art matching blood-lang.org's `beat.wasm` aesthetic.
+// Renders on a fast 48x48 logical grid (13x fewer rays than 176x176 -> < 0.2 ms/frame) and
+// expands to crisp 4x4 integer blocks inside a 192x192 RGBA8 texture so GPU bilinear filtering
+// never blurs the retro pixels.
+
+pub const PIXEL_GRID: u64 = 48
+pub const PIXEL_SCALE: u64 = 4
+pub const DROPLET_DIM: u64 = PIXEL_GRID * PIXEL_SCALE
+
+@budget(max_heap_allocs: 0)
+priv fn c01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = c01(0.5 + 0.5 * (b - a) / k)
+    let m = b * (1.0 - h) + a * h
+    m - k * h * (1.0 - h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+/// Classic 4x4 Bayer ordered dithering threshold in [0.0, 1.0).
+@budget(max_heap_allocs: 0)
+priv fn bayer4(x: u64, y: u64) -> f32 {
+    let mx = x & 3u64
+    let my = y & 3u64
+    let v: u64 = match my {
+        0 => match mx { 0 => 0, 1 => 8, 2 => 2, _ => 10 }
+        1 => match mx { 0 => 12, 1 => 4, 2 => 14, _ => 6 }
+        2 => match mx { 0 => 3, 1 => 11, 2 => 1, _ => 9 }
+        _ => match mx { 0 => 15, 1 => 7, 2 => 13, _ => 5 }
+    }
+    (v.to_f32() + 0.5) / 16.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn droplet_heart_pulse(t: f32, fast: bool) -> f32 {
+    let rate: f32 = if fast { 1.85 } else { 0.95 }
+    let ph = (t * rate) - (t * rate).floor()
+    let d1 = (ph - 0.14) * 11.0
+    let d2 = (ph - 0.31) * 15.0
+    c01(1.0 / (1.0 + d1 * d1) + 0.55 / (1.0 + d2 * d2))
+}
+
+/// Signed distance to a sculpted organic 3D liquid-blood droplet + two orbiting metaballs.
+@budget(max_heap_allocs: 0)
+priv fn scene_sdf(px: f32, py: f32, pz: f32, t: f32, pulse: f32) -> f32 {
+    let bob = std.f32.sin(t * 1.4) * 0.06
+    let y0 = py - bob
+    let sx = 1.0 + pulse * 0.055
+    let sy = 1.0 - pulse * 0.028 + std.f32.sin(t * 1.4) * 0.022
+
+    let wy = y0 * 0.96
+    let qx = px / sx + std.f32.sin(wy * 4.4 + t * 2.0) * 0.016
+    let qz = pz / sx + std.f32.cos(wy * 4.1 - t * 1.7) * 0.016
+    let qy = wy / sy
+
+    let d_bulb = len3(qx, qy + 0.22, qz) - 0.52
+    let d_mid = len3(qx, qy - 0.20, qz) - 0.32
+    let d_tip = len3(qx, qy - 0.56, qz) - 0.15
+    let d_cap = len3(qx, qy - 0.78, qz) - 0.072
+
+    let body = smin(d_bulb, d_mid, 0.26)
+    let body2 = smin(body, d_tip, 0.24)
+    let main_d = smin(body2, d_cap, 0.14)
+
+    // Two orbiting liquid blood droplets that stretch & merge via smin!
+    let a1 = t * 1.15
+    let m1x = std.f32.cos(a1) * 0.86
+    let m1y = -0.08 + std.f32.sin(a1 * 1.4) * 0.25
+    let m1z = std.f32.sin(a1) * 0.62
+    let d_m1 = len3(px - m1x, py - m1y, pz - m1z) - (0.105 + pulse * 0.02)
+
+    let a2 = -t * 0.88 + 2.4
+    let m2x = std.f32.cos(a2) * 0.78
+    let m2y = 0.24 + std.f32.cos(a2 * 1.6) * 0.22
+    let m2z = std.f32.sin(a2) * 0.68
+    let d_m2 = len3(px - m2x, py - m2y, pz - m2z) - 0.075
+
+    let with_m1 = smin(main_d, d_m1, 0.19)
+    smin(with_m1, d_m2, 0.15)
+}
+
+/// 6-step retro crimson blood palette indexed after Bayer 4x4 ordered quantization.
+@budget(max_heap_allocs: 0)
+priv fn palette_color(level: u8) -> (u8, u8, u8, u8) {
+    match level {
+        0 => (0u8, 0u8, 0u8, 0u8)            // background transparent
+        1 => (66u8, 8u8, 19u8, 255u8)        // deep arterial shadow
+        2 => (145u8, 16u8, 38u8, 255u8)      // mid blood crimson
+        3 => (220u8, 31u8, 58u8, 255u8)      // iconic #dc1f3a Blood red
+        4 => (255u8, 72u8, 98u8, 255u8)      // hot ruby rim
+        _ => (255u8, 224u8, 230u8, 255u8)    // crisp pixel specular spark
+    }
+}
+
+/// Writes one crisp PIXEL_SCALE x PIXEL_SCALE pixel block with a subtle 1px dot-matrix gap.
+@budget(max_heap_allocs: 0)
+priv fn write_pixel_block(mut buf: Vec<u8>, gx: u64, gy: u64, r: u8, g: u8, b: u8, a: u8) {
+    let dim = DROPLET_DIM
+    let x0 = gx * PIXEL_SCALE
+    let y0 = gy * PIXEL_SCALE
+    let sy: u64 = 0
+    while sy < PIXEL_SCALE {
+        let row_off = (y0 + sy) * dim
+        let is_gap_y = sy == (PIXEL_SCALE - 1)
+        let sx: u64 = 0
+        while sx < PIXEL_SCALE {
+            let is_gap = is_gap_y || (sx == (PIXEL_SCALE - 1))
+            let idx = (row_off + x0 + sx) * 4
+            if is_gap && a > 0u8 {
+                // Dark CRT/dot-matrix separator matching blood-lang.org beat.wasm
+                buf[idx] = (r / 4u8)
+                buf[idx + 1] = (g / 4u8)
+                buf[idx + 2] = (b / 4u8)
+                buf[idx + 3] = 200u8
+            } else {
+                buf[idx] = r
+                buf[idx + 1] = g
+                buf[idx + 2] = b
+                buf[idx + 3] = a
+            }
+            sx += 1
+        }
+        sy += 1
+    }
+}
+
+/// Renders one frame of the Bayer-dithered pixel-art 3D blood droplet into `buf` (192x192 RGBA8).
+pub fn render_liquid_blood_frame(mut buf: Vec<u8>, t: f32, fast: bool) {
+    let need = DROPLET_DIM * DROPLET_DIM * 4
+    if buf.len() < need {
+        buf.clear()
+        for _ in 0..need {
+            buf.push(0u8)
+        }
+    }
+
+    let grid = PIXEL_GRID
+    let pulse = droplet_heart_pulse(t, fast)
+    let inv_grid = 2.0 / grid.to_f32()
+    let cam_z: f32 = 2.75
+
+    // Key light (upper-left-front) + back rim light
+    let l1x: f32 = -0.46
+    let l1y: f32 = 0.64
+    let l1z: f32 = 0.61
+    let l2x: f32 = 0.68
+    let l2y: f32 = 0.22
+    let l2z: f32 = -0.70
+    let h1x: f32 = -0.25
+    let h1y: f32 = 0.35
+    let h1z: f32 = 0.90
+
+    let gy: u64 = 0
+    while gy < grid {
+        let ny = 1.0 - (gy.to_f32() + 0.5) * inv_grid
+        let gx: u64 = 0
+        while gx < grid {
+            let nx = (gx.to_f32() + 0.5) * inv_grid - 1.0
+            let bayer = bayer4(gx, gy)
+
+            let rdx_raw = nx * 1.08
+            let rdy_raw = ny * 1.08
+            let rdz_raw: f32 = -1.75
+            let rd_inv = 1.0 / len3(rdx_raw, rdy_raw, rdz_raw)
+            let rdx = rdx_raw * rd_inv
+            let rdy = rdy_raw * rd_inv
+            let rdz = rdz_raw * rd_inv
+
+            // Fast bounding-sphere check
+            let b_proj = -(cam_z * rdz)
+            let cx_c = b_proj * rdx
+            let cy_c = b_proj * rdy
+            let cz_c = cam_z + b_proj * rdz
+            let dist_sq = cx_c * cx_c + cy_c * cy_c + cz_c * cz_c
+
+            let hit = false
+            let depth: f32 = 1.25
+            let min_d: f32 = 10.0
+
+            if dist_sq < 1.56 {
+                let s: u64 = 0
+                while s < 20 {
+                    let d = scene_sdf(rdx * depth, rdy * depth, cam_z + rdz * depth, t, pulse)
+                    if d < min_d { min_d = d }
+                    if d < 0.012 {
+                        hit = true
+                        break
+                    }
+                    depth += d
+                    if depth > 4.3 { break }
+                    s += 1
+                }
+            }
+
+            if hit {
+                let hx = rdx * depth
+                let hy = rdy * depth
+                let hz = cam_z + rdz * depth
+
+                let eps: f32 = 0.018
+                let norm_x = scene_sdf(hx + eps, hy, hz, t, pulse) - scene_sdf(hx - eps, hy, hz, t, pulse)
+                let norm_y = scene_sdf(hx, hy + eps, hz, t, pulse) - scene_sdf(hx, hy - eps, hz, t, pulse)
+                let norm_z = scene_sdf(hx, hy, hz + eps, t, pulse) - scene_sdf(hx, hy, hz - eps, t, pulse)
+                let g_inv = 1.0 / len3(norm_x, norm_y, norm_z)
+                let snx = norm_x * g_inv
+                let sny = norm_y * g_inv
+                let snz = norm_z * g_inv
+
+                let ndv = c01(-(snx * rdx + sny * rdy + snz * rdz))
+                let f1 = 1.0 - ndv
+                let fresnel = f1 * f1 * 0.55
+
+                let ndl1 = c01(snx * l1x + sny * l1y + snz * l1z)
+                let wrap = c01((snx * l1x + sny * l1y + snz * l1z + 0.35) / 1.35)
+                let back_dot = c01(-(snx * l2x + sny * l2y + snz * l2z))
+                let sss = back_dot * 0.32 * (0.65 + pulse * 0.45)
+
+                let ndh1 = c01(snx * h1x + sny * h1y + snz * h1z)
+                let sp2 = ndh1 * ndh1
+                let sp4 = sp2 * sp2
+                let spec = sp4 * sp4 * 1.15
+
+                // Continuous luminance mapped into 5 Bayer-dithered crimson shades
+                let lum = c01(0.08 + wrap * 0.48 + ndl1 * 0.24 + sss + fresnel * 0.42 + spec * 0.95 + pulse * 0.08)
+                let scaled = lum * 4.2 + (bayer - 0.5) * 0.92
+                let lvl: u8 = if scaled >= 3.85 {
+                    5u8
+                } else if scaled >= 2.85 {
+                    4u8
+                } else if scaled >= 1.95 {
+                    3u8
+                } else if scaled >= 1.05 {
+                    2u8
+                } else {
+                    1u8
+                }
+                let (r, g, b, a) = palette_color(lvl)
+                write_pixel_block(mut buf, gx, gy, r, g, b, a)
+            } else {
+                // Retro Bayer-dithered rim halo & subtle beat-matrix dot grid behind the droplet
+                let halo = if min_d < 0.34 { c01(1.0 - min_d / 0.34) } else { 0.0 }
+                let floor_d = len3(nx * 1.55, (ny + 0.78) * 6.0, 0.0)
+                let floor_glow = if floor_d < 1.0 { (1.0 - floor_d) * 0.55 } else { 0.0 }
+                let bg_val = c01(halo * halo * (0.58 + pulse * 0.28) + floor_glow)
+                if bg_val > bayer && len3(nx, ny, 0.0) < 0.92 {
+                    let dim_lvl: u8 = if bg_val > 0.72 { 2u8 } else { 1u8 }
+                    let (r, g, b, _) = palette_color(dim_lvl)
+                    write_pixel_block(mut buf, gx, gy, r, g, b, 210u8)
+                } else if ((gx & 1u64) == 0u64) && ((gy & 1u64) == 0u64) && len3(nx, ny, 0.0) < 0.88 {
+                    // Subtle dark dotted matrix field echoing blood-lang.org beat.wasm
+                    write_pixel_block(mut buf, gx, gy, 34u8, 22u8, 24u8, 130u8)
+                } else {
+                    write_pixel_block(mut buf, gx, gy, 0u8, 0u8, 0u8, 0u8)
+                }
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+}

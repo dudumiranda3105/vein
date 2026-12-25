@@ -1,0 +1,431 @@
+namespace vein
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum Preset {
+    BestMp4
+    Video1080
+    Video720
+    AudioMp3
+    AudioM4a
+}
+
+pub fn Preset.label(p: Preset) -> str {
+    match p {
+        .BestMp4 => "Best MP4"
+        .Video1080 => "1080p MP4"
+        .Video720 => "720p MP4"
+        .AudioMp3 => "Audio MP3"
+        .AudioM4a => "Audio M4A"
+    }
+}
+
+pub fn Preset.slug(p: Preset) -> str {
+    match p {
+        .BestMp4 => "best-mp4"
+        .Video1080 => "1080p-mp4"
+        .Video720 => "720p-mp4"
+        .AudioMp3 => "mp3"
+        .AudioM4a => "m4a"
+    }
+}
+
+pub fn Preset.from_slug(s: str) -> Preset {
+    if s == "1080p-mp4" { return .Video1080 }
+    if s == "720p-mp4" { return .Video720 }
+    if s == "mp3" { return .AudioMp3 }
+    if s == "m4a" { return .AudioM4a }
+    .BestMp4
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum JobStatus {
+    Queued
+    Downloading
+    Processing
+    Done
+    Failed
+    Cancelled
+}
+
+pub fn JobStatus.label(s: JobStatus) -> str {
+    match s {
+        .Queued => "Queued"
+        .Downloading => "Downloading"
+        .Processing => "FFmpeg"
+        .Done => "Done"
+        .Failed => "Failed"
+        .Cancelled => "Cancelled"
+    }
+}
+
+pub struct DownloadJob {
+    pub id: u64
+    pub url: str
+    pub title: str
+    pub output_dir: str
+    pub output_file: str
+    pub preset: Preset
+    pub subtitles: bool
+    pub embed_thumb: bool
+    pub playlist: bool
+    pub status: JobStatus
+    pub progress: f32
+    pub display_progress: f32
+    pub downloaded_bytes: u64
+    pub total_bytes: u64
+    pub speed_bps: f64
+    pub eta_s: i64
+    pub started_ns: i64
+    pub elapsed_ms: u64
+    pub stage: str
+    pub error_msg: str
+}
+
+pub struct HistoryItem {
+    pub id: i64
+    pub url: str
+    pub title: str
+    pub preset: str
+    pub file_path: str
+    pub status: str
+    pub finished_at: str
+    pub elapsed_ms: u64
+}
+
+pub enum ProgressUpdate {
+    None
+    Meta {
+        title: str
+    }
+    Stage {
+        text: str
+    }
+    Progress {
+        status: str
+        downloaded: u64
+        total: u64
+        speed_bps: f64
+        eta_s: i64
+        title: str
+        filename: str
+    }
+    Done {
+        title: str
+        filepath: str
+    }
+    Processing
+    ErrorLine {
+        message: str
+    }
+}
+
+pub fn validate_url(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return .None
+    }
+    if trimmed.contains("\n") || trimmed.contains("\r") {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+priv fn parse_u64_opt(s: str) -> u64 {
+    let t = s.trim()
+    if t.is_empty() || t == "NA" || t == "None" {
+        return 0
+    }
+    // yt-dlp sometimes emits floats like "12345.0"
+    let int_part = match try { t.find(".")? } catch { NotFound { .. } => t.len() } {
+        n if n < t.len() => t[0..n].clone()
+        _ => t.clone()
+    }
+    try { std.num.parse_u64(int_part)? } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> f64 {
+    let t = s.trim()
+    if t.is_empty() || t == "NA" || t == "None" {
+        return 0.0
+    }
+    try { std.num.parse_f64(t)? } catch {
+        std.Malformed { .. } => 0.0
+    }
+}
+
+priv fn parse_i64_opt(s: str) -> i64 {
+    let t = s.trim()
+    if t.is_empty() || t == "NA" || t == "None" {
+        return -1
+    }
+    let int_part = match try { t.find(".")? } catch { NotFound { .. } => t.len() } {
+        n if n < t.len() => t[0..n].clone()
+        _ => t.clone()
+    }
+    try { std.num.parse_i64(int_part)? } catch {
+        std.Malformed { .. } => -1
+        std.Overflow { .. } => -1
+    }
+}
+
+priv fn clean_field(s: str) -> str {
+    let t = s.trim()
+    if t == "NA" || t == "None" { "" } else { t }
+}
+
+/// Parses one newline-stripped line from yt-dlp stdout or stderr.
+pub fn parse_ytdlp_line(raw: str) -> ProgressUpdate {
+    let line = raw.trim()
+    if line.is_empty() {
+        return .None
+    }
+    if line.starts_with("VEIN|") {
+        let parts = line.split("|")
+        if parts.len() >= 9 {
+            let status = clean_field(parts[1])
+            let downloaded = parse_u64_opt(parts[2])
+            let total_exact = parse_u64_opt(parts[3])
+            let total_est = parse_u64_opt(parts[4])
+            let total = if total_exact > 0 { total_exact } else { total_est }
+            let speed_bps = parse_f64_opt(parts[5])
+            let eta_s = parse_i64_opt(parts[6])
+            let title = clean_field(parts[7])
+            let filename = clean_field(parts[8])
+            return .Progress {
+                status,
+                downloaded,
+                total,
+                speed_bps,
+                eta_s,
+                title,
+                filename,
+            }
+        }
+        return .None
+    }
+    if line.starts_with("VEIN_META|") {
+        let parts = line.split("|")
+        if parts.len() >= 2 {
+            let title = clean_field(parts[1])
+            if !title.is_empty() {
+                return .Meta { title }
+            }
+        }
+        return .None
+    }
+    if line.starts_with("VEIN_DONE|") {
+        let parts = line.split("|")
+        if parts.len() >= 3 {
+            return .Done {
+                title: clean_field(parts[1]),
+                filepath: clean_field(parts[2]),
+            }
+        }
+        return .None
+    }
+    if line.starts_with("[Merger]") || line.starts_with("[ExtractAudio]") || line.starts_with("[EmbedThumbnail]") || line.starts_with("[EmbedSubtitle]") || line.starts_with("[Fixup") {
+        return .Processing
+    }
+    if line.contains("Solving JS challenges") {
+        return .Stage { text: "Solving JS challenge..." }
+    }
+    if line.starts_with("[youtube]") {
+        if line.contains("Extracting URL") {
+            return .Stage { text: "Extracting URL..." }
+        }
+        if line.contains("Downloading m3u8") {
+            return .Stage { text: "Reading stream manifest..." }
+        }
+        return .Stage { text: "Fetching metadata..." }
+    }
+    if line.starts_with("[info]") {
+        return .Stage { text: "Selecting formats..." }
+    }
+    if line.starts_with("[download] Destination:") {
+        return .Stage { text: "Starting stream..." }
+    }
+    if line.starts_with("ERROR:") {
+        return .ErrorLine { message: line }
+    }
+    .None
+}
+
+/// Builds the exact yt-dlp argv for a job (never invoked through a shell).
+pub fn build_ytdlp_args(job: DownloadJob, use_aria2c: bool, cache_dir: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--no-quiet",
+        "--newline",
+        "--progress",
+        "--no-color",
+        "--no-warnings",
+        "--no-mtime",
+        "--encoding",
+        "utf-8",
+        "--restrict-filenames",
+        "--windows-filenames",
+        "--concurrent-fragments",
+        "8",
+        "--http-chunk-size",
+        "10M",
+        "--buffer-size",
+        "1M",
+        "--print",
+        "before_dl:VEIN_META|%(title)s",
+        "--progress-template",
+        "download:VEIN|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.title)s|%(progress.filename)s",
+        "--print",
+        "after_move:VEIN_DONE|%(title)s|%(filepath)s",
+        "-P",
+        job.output_dir.clone(),
+        "-o",
+        "%(title)s [%(id)s].%(ext)s",
+    ]
+    if !cache_dir.is_empty() {
+        args.push("--cache-dir")
+        args.push(cache_dir.clone())
+    }
+    if use_aria2c {
+        args.push("--downloader")
+        args.push("aria2c")
+        args.push("--downloader-args")
+        args.push("aria2c:-x 16 -s 16 -k 1M --file-allocation=none --console-log-level=warn --summary-interval=0")
+    }
+    if job.playlist {
+        args.push("--yes-playlist")
+    } else {
+        args.push("--no-playlist")
+    }
+    match job.preset {
+        .BestMp4 => {
+            args.push("-f")
+            args.push("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b")
+            args.push("--merge-output-format")
+            args.push("mp4")
+        }
+        .Video1080 => {
+            args.push("-f")
+            args.push("bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b")
+            args.push("--merge-output-format")
+            args.push("mp4")
+        }
+        .Video720 => {
+            args.push("-f")
+            args.push("bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720]+ba/b")
+            args.push("--merge-output-format")
+            args.push("mp4")
+        }
+        .AudioMp3 => {
+            args.push("-x")
+            args.push("--audio-format")
+            args.push("mp3")
+            args.push("--audio-quality")
+            args.push("0")
+        }
+        .AudioM4a => {
+            args.push("-f")
+            args.push("ba[ext=m4a]/ba")
+            args.push("-x")
+            args.push("--audio-format")
+            args.push("m4a")
+            args.push("--audio-quality")
+            args.push("0")
+        }
+    }
+    if job.subtitles {
+        args.push("--write-subs")
+        args.push("--write-auto-subs")
+        args.push("--sub-langs")
+        args.push("en.*,pt.*")
+        if !(job.preset is .AudioMp3 | .AudioM4a) {
+            args.push("--embed-subs")
+        }
+    }
+    if job.embed_thumb {
+        args.push("--embed-thumbnail")
+    }
+    args.push("--")
+    args.push(job.url.clone())
+    args
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes == 0 {
+        return "0 B"
+    }
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if bytes >= gib {
+        let whole = bytes / gib
+        let tenths = ((bytes % gib) * 10) / gib
+        return "${whole}.${tenths} GiB"
+    }
+    if bytes >= mib {
+        let whole = bytes / mib
+        let tenths = ((bytes % mib) * 10) / mib
+        return "${whole}.${tenths} MiB"
+    }
+    if bytes >= kib {
+        let whole = bytes / kib
+        return "${whole} KiB"
+    }
+    "${bytes} B"
+}
+
+pub fn format_speed(bps: f64) -> str {
+    if !(bps > 0.0) {
+        return "--"
+    }
+    "${format_bytes(bps.to_u64())}/s"
+}
+
+pub fn format_eta(eta_s: i64) -> str {
+    if eta_s < 0 {
+        return "--:--"
+    }
+    let total = eta_s.to_u64()
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    let mm = if m < 10 { "0${m}" } else { "${m}" }
+    let ss = if s < 10 { "0${s}" } else { "${s}" }
+    if h > 0 {
+        "${h}:${mm}:${ss}"
+    } else {
+        "${mm}:${ss}"
+    }
+}
+
+pub fn format_percent(p: f32) -> str {
+    let clamped = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    let pct = (clamped * 1000.0).round().to_u64()
+    "${pct / 10}.${pct % 10}%"
+}
+
+pub fn format_duration_ms(ms: u64) -> str {
+    if ms < 1000 {
+        let tenths = (ms + 50) / 100
+        if tenths >= 10 {
+            return "1.0s"
+        }
+        return "0.${tenths}s"
+    }
+    if ms < 60000 {
+        let tenths = (ms + 50) / 100
+        return "${tenths / 10}.${tenths % 10}s"
+    }
+    let total_s = (ms + 500) / 1000
+    let h = total_s / 3600
+    let m = (total_s % 3600) / 60
+    let s = total_s % 60
+    if h > 0 {
+        return "${h}h ${m}m ${s}s"
+    }
+    "${m}m ${s}s"
+}
