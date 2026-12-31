@@ -1,6 +1,6 @@
 namespace vein
 
-pub const VERSION: str = "1.1.0"
+pub const VERSION: str = "1.1.1"
 
 /// Documented Win32 helper applying our embedded icon (WM_SETICON) and obsidian #090909 DWM caption.
 @derive(abi.C)

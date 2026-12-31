@@ -139,10 +139,38 @@ priv fn apply_update(mut jobs: Vec<DownloadJob>, job_id: u64, move update: Progr
     }
 }
 
-priv fn drain_worker_pipes(mut w: ActiveWorker, mut jobs: Vec<DownloadJob>) {
+priv fn flush_pending(mut pending: std.bytes.Bytes) -> Option<str> {
+    let view = pending.view_of()
+    if view.len() == 0 {
+        return .None
+    }
+    let end = if view[view.len() - 1] == '\r' { view.len() - 1 } else { view.len() }
+    let line = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        line.push_byte(view[i])
+    }
+    pending = std.bytes.Bytes.new()
+    try { .Some(line.to_str()?) } catch { std.Malformed { .. } => .Some("") }
+}
+
+priv fn process_stderr_line(line: str, job_id: u64, mut jobs: Vec<DownloadJob>, mut last_error: str) {
+    if line.is_empty() { return }
+    let upd = parse_ytdlp_line(line)
+    if upd is .None {
+        if line.contains("ERROR") || line.contains("error") {
+            last_error = line.clone()
+        }
+    } else {
+        apply_update(mut jobs, job_id, move upd, mut last_error)
+    }
+}
+
+priv fn drain_worker_pipes(mut w: ActiveWorker, mut jobs: Vec<DownloadJob>, flush_eof: bool) {
     let chunk = std.bytes.Bytes.with_capacity(16384)
-    // Poll stdout non-blockingly (1 ms budget)
-    for _ in 0..4u64 {
+    let out_iters: u64 = if flush_eof { 64u64 } else { 4u64 }
+    let err_iters: u64 = if flush_eof { 32u64 } else { 2u64 }
+    // Poll stdout non-blockingly (1 ms budget per read)
+    for _ in 0..out_iters {
         chunk.clear()
         let n = try { w.child.read_stdout_within(mut chunk, 1000000)? } catch {
             std.sys.IoError { .. } => 0
@@ -156,8 +184,8 @@ priv fn drain_worker_pipes(mut w: ActiveWorker, mut jobs: Vec<DownloadJob>) {
             }
         }
     }
-    // Poll stderr non-blockingly (1 ms budget)
-    for _ in 0..2u64 {
+    // Poll stderr non-blockingly (1 ms budget per read)
+    for _ in 0..err_iters {
         chunk.clear()
         let n = try { w.child.read_stderr_within(mut chunk, 1000000)? } catch {
             std.sys.IoError { .. } => 0
@@ -165,16 +193,18 @@ priv fn drain_worker_pipes(mut w: ActiveWorker, mut jobs: Vec<DownloadJob>) {
         if n == 0 { break }
         w.err_pending.push_bytes(chunk.view_of())
         while pop_line(mut w.err_pending) is .Some(line) {
+            process_stderr_line(line, w.job_id, mut jobs, mut w.last_error)
+        }
+    }
+    if flush_eof {
+        if flush_pending(mut w.out_pending) is .Some(line) {
             if !line.is_empty() {
                 let upd = parse_ytdlp_line(line)
-                if upd is .None {
-                    if line.contains("ERROR") || line.contains("error") {
-                        w.last_error = line.clone()
-                    }
-                } else {
-                    apply_update(mut jobs, w.job_id, move upd, mut w.last_error)
-                }
+                apply_update(mut jobs, w.job_id, move upd, mut w.last_error)
             }
+        }
+        if flush_pending(mut w.err_pending) is .Some(line) {
+            process_stderr_line(line, w.job_id, mut jobs, mut w.last_error)
         }
     }
 }
@@ -236,12 +266,12 @@ priv fn poll_one_slot(
     mut history_dirty: bool,
 ) -> Option<ActiveWorker> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let .Some(w) = move slot else { return .None }
-    drain_worker_pipes(mut w, mut jobs)
+    drain_worker_pipes(mut w, mut jobs, false)
     let exited: Option<std.sys.Exit> = try { w.child.try_wait()? } catch {
         std.sys.IoError { .. } => .None
     }
     if exited is .Some(ex) {
-        drain_worker_pipes(mut w, mut jobs)
+        drain_worker_pipes(mut w, mut jobs, true)
         let ok = ex is .Code { code: 0 }
         let ActiveWorker { job_id, child, last_error, .. } = move w
         let _ = child.close_exit() catch { std.sys.IoError { .. } => ex }

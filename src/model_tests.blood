@@ -86,6 +86,30 @@ test "format helpers produce clean strings" {
     assert format_duration_ms(72000) == "1m 12s"
 }
 
+test "parse_ytdlp_line preserves pipes inside titles" {
+    let m = parse_ytdlp_line("VEIN_META|Artist | Track | Official Video")
+    assert m is .Meta { title: "Artist | Track | Official Video" }
+
+    let p = parse_ytdlp_line("VEIN|downloading|524288|1048576|NA|2097152.0|12.0|Artist | Track|C:\\Downloads\\out.mp4")
+    assert p is .Progress { title: "Artist | Track", filename: "C:\\Downloads\\out.mp4", .. }
+
+    let d = parse_ytdlp_line("VEIN_DONE|Artist | Track | 4K|C:\\Downloads\\Track.mp4")
+    assert d is .Done { title: "Artist | Track | 4K", filepath: "C:\\Downloads\\Track.mp4" }
+}
+
+test "Preset.from_slug accepts both slugs and stored labels" {
+    assert Preset.from_slug("best-mp4") == .BestMp4
+    assert Preset.from_slug("Best MP4") == .BestMp4
+    assert Preset.from_slug("1080p-mp4") == .Video1080
+    assert Preset.from_slug("1080p MP4") == .Video1080
+    assert Preset.from_slug("720p-mp4") == .Video720
+    assert Preset.from_slug("720p MP4") == .Video720
+    assert Preset.from_slug("mp3") == .AudioMp3
+    assert Preset.from_slug("Audio MP3") == .AudioMp3
+    assert Preset.from_slug("m4a") == .AudioM4a
+    assert Preset.from_slug("Audio M4A") == .AudioM4a
+}
+
 test "fuzz parse_ytdlp_line never crashes on arbitrary text" (seed: u64, mut random: std.Tape) {
     let s = random.utf8(120)
     let u = parse_ytdlp_line(s)

@@ -25,7 +25,7 @@ For multi-connection downloads, install [`aria2`](https://aria2.github.io/) as w
 
 ### <img src=".github/readme/build.png" alt="Build" height="48">
 
-You need [Blood](https://github.com/anomalyco/blood) `0.0.23`, LLVM and the Windows SDK (see the Blood install guide).
+You need [Blood](https://github.com/anomalyco/blood) `0.0.24`, LLVM and the Windows SDK (see the Blood install guide).
 
 ```powershell
 blood check

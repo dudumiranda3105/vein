@@ -30,10 +30,10 @@ pub fn Preset.slug(p: Preset) -> str {
 }
 
 pub fn Preset.from_slug(s: str) -> Preset {
-    if s == "1080p-mp4" { return .Video1080 }
-    if s == "720p-mp4" { return .Video720 }
-    if s == "mp3" { return .AudioMp3 }
-    if s == "m4a" { return .AudioM4a }
+    if s == "1080p-mp4" || s == "1080p MP4" { return .Video1080 }
+    if s == "720p-mp4" || s == "720p MP4" { return .Video720 }
+    if s == "mp3" || s == "Audio MP3" { return .AudioMp3 }
+    if s == "m4a" || s == "Audio M4A" { return .AudioM4a }
     .BestMp4
 }
 
@@ -179,6 +179,19 @@ priv fn clean_field(s: str) -> str {
     if t == "NA" || t == "None" { "" } else { t }
 }
 
+priv fn join_parts(parts: [str], start: u64, end_excl: u64, sep: str) -> str {
+    let out = ""
+    let i = start
+    while i < end_excl {
+        if i > start {
+            out = "${out}${sep}"
+        }
+        out = "${out}${parts[i]}"
+        i += 1
+    }
+    out
+}
+
 /// Parses one newline-stripped line from yt-dlp stdout or stderr.
 pub fn parse_ytdlp_line(raw: str) -> ProgressUpdate {
     let line = raw.trim()
@@ -195,8 +208,9 @@ pub fn parse_ytdlp_line(raw: str) -> ProgressUpdate {
             let total = if total_exact > 0 { total_exact } else { total_est }
             let speed_bps = parse_f64_opt(parts[5])
             let eta_s = parse_i64_opt(parts[6])
-            let title = clean_field(parts[7])
-            let filename = clean_field(parts[8])
+            let last = parts.len() - 1
+            let title = clean_field(join_parts(parts.view_of(), 7, last, "|"))
+            let filename = clean_field(parts[last])
             return .Progress {
                 status,
                 downloaded,
@@ -212,7 +226,7 @@ pub fn parse_ytdlp_line(raw: str) -> ProgressUpdate {
     if line.starts_with("VEIN_META|") {
         let parts = line.split("|")
         if parts.len() >= 2 {
-            let title = clean_field(parts[1])
+            let title = clean_field(join_parts(parts.view_of(), 1, parts.len(), "|"))
             if !title.is_empty() {
                 return .Meta { title }
             }
@@ -222,9 +236,10 @@ pub fn parse_ytdlp_line(raw: str) -> ProgressUpdate {
     if line.starts_with("VEIN_DONE|") {
         let parts = line.split("|")
         if parts.len() >= 3 {
+            let last = parts.len() - 1
             return .Done {
-                title: clean_field(parts[1]),
-                filepath: clean_field(parts[2]),
+                title: clean_field(join_parts(parts.view_of(), 1, last, "|")),
+                filepath: clean_field(parts[last]),
             }
         }
         return .None

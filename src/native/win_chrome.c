@@ -129,6 +129,15 @@ static LRESULT CALLBACK vein_frameless_proc(
                 if (on_top)    return HTTOP;
                 if (on_bottom) return HTBOTTOM;
             }
+            POINT cpt = pt;
+            RECT cr;
+            if (ScreenToClient(hwnd, &cpt) && GetClientRect(hwnd, &cr)) {
+                if (cpt.y >= 0 && cpt.y < top_h) {
+                    if (cpt.x >= cr.right - btn_w) return HTCLIENT;
+                    return HTCAPTION;
+                }
+                return HTCLIENT;
+            }
             if (pt.y < wr.top + top_h) {
                 if (pt.x >= wr.right - btn_w) return HTCLIENT;
                 return HTCAPTION;
